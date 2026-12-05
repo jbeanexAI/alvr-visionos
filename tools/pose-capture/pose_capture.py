@@ -366,6 +366,51 @@ def head_pivot(session: Session, hmd: int, steps: list[str]) -> dict | None:
                          "fit_rms_mm": float(residual * 1000)}}
 
 
+def yaw_alignment(session: Session, hmd: int, roles: dict) -> dict | None:
+    """Rotation about the vertical axis between tracker and headset space, from the walks.
+
+    The hip tracker and headset move along the same path when you walk, so the best-fit rotation from the hip's path
+    onto the headset's is the twist between the two spaces. Planted-foot heights can't see a twist. Positive means
+    the trackers are turned counterclockwise seen from above.
+    """
+    if not roles["waist"]:
+        return None
+    hip = session.series[roles["waist"][0]]
+    hip = hip[hip[:, 2] == 1]
+    results, paths = {}, []
+    for step in ("walk_forward", "walk_side"):
+        head = session.window(hmd, step)
+        if len(head) < 50 or len(hip) < 50:
+            continue
+        width = max(3, int(round(0.25 / max(float(np.median(np.diff(head[:, 0]))), 1e-3))))
+        kernel = np.ones(width) / width
+
+        def smooth(points: np.ndarray) -> np.ndarray:
+            padded = np.pad(points, ((width // 2, width - 1 - width // 2), (0, 0)), mode="edge")
+            return np.column_stack([np.convolve(padded[:, k], kernel, mode="valid") for k in range(2)])
+
+        head_path = smooth(head[:, [4, 6]])
+        hip_path = smooth(np.column_stack([np.interp(head[:, 0], hip[:, 0], hip[:, k]) for k in (4, 6)]))
+        settle = min(50, len(head_path) // 4)
+        head_path -= head_path[:settle].mean(axis=0)
+        hip_path -= hip_path[:settle].mean(axis=0)
+        paths.append((hip_path, head_path))
+        results[step] = _path_rotation(hip_path, head_path)
+    if len(paths) > 1:
+        results["combined"] = _path_rotation(np.vstack([p[0] for p in paths]), np.vstack([p[1] for p in paths]))
+    return results or None
+
+
+def _path_rotation(hip: np.ndarray, head: np.ndarray) -> dict:
+    """Least-squares rotation (x, z plane) taking the hip path onto the head path, as the trackers' yaw."""
+    h = hip.T @ head
+    angle = math.atan2(h[0, 1] - h[1, 0], h[0, 0] + h[1, 1])
+    c, s = math.cos(angle), math.sin(angle)
+    residual = head - hip @ np.array([[c, s], [-s, c]])
+    return {"yaw_deg": math.degrees(angle), "fit_rms_cm": float(np.sqrt((residual ** 2).sum(axis=1).mean()) * 100),
+            "path_m": float(np.linalg.norm(head, axis=1).max())}
+
+
 def stillness(session: Session) -> list[dict]:
     out = []
     for index, device in sorted(session.devices.items()):
@@ -424,6 +469,7 @@ def analyze(folder: Path) -> dict:
         "walking": [w for w in (walking_tilt(session, hmd, roles, s) for s in ("walk_forward", "walk_side")) if w],
         "vertical": [v for v in (vertical_move(session, hmd, roles, s) for s in ("knee_bends", "squats")) if v],
         "pivot": head_pivot(session, hmd, ["nods", "tilts", "turns"]),
+        "yaw": yaw_alignment(session, hmd, roles),
         "stillness": stillness(session),
         "drift": drift(session, hmd, roles),
         "windows": {k: [a - session.t0, b - session.t0] for k, (a, b) in session.windows.items()},
@@ -450,6 +496,20 @@ def verdicts(result: dict) -> list[str]:
             lines.append(f"Couldn't measure tilt during {w['step']}: {w['error']}.")
     if not tilts and not any("error" in w for w in result["walking"]):
         lines.append("No foot trackers were found, so tracker tilt couldn't be measured.")
+    yaw = result.get("yaw") or {}
+    twist = yaw.get("combined") or next(iter(yaw.values()), None)
+    if twist:
+        size = abs(twist["yaw_deg"])
+        direction = "counterclockwise" if twist["yaw_deg"] > 0 else "clockwise"
+        if size >= 3.0:
+            lines.append(f"<b>Trackers are turned {size:.1f}° {direction}</b> (seen from above) relative to the headset. "
+                         f"That twists the avatar's hips against its head, which can turn nods into partial head "
+                         f"rolls. Recalibrate Space Calibrator.")
+        elif size >= 1.5:
+            lines.append(f"Trackers are turned slightly ({size:.1f}° {direction} seen from above) relative to the "
+                         f"headset.")
+        else:
+            lines.append(f"Tracker and headset directions line up ({twist['yaw_deg']:+.1f}°).")
     for v in result["vertical"]:
         if v["step"] == "knee_bends":
             if v["headset_travel_cm"] < 5:
@@ -498,6 +558,9 @@ def write_report(folder: Path) -> Path:
         f"<tr><td>{v['step']}</td><td>{v['headset_travel_cm']:.0f} cm</td><td>{v['headset_rotation_deg']:.1f}°</td>"
         f"<td>{v.get('waist_travel_cm', float('nan')):.0f} cm</td><td>{v.get('hip_drift_cm_per_10cm', float('nan')):.1f} cm</td>"
         f"<td>{v.get('hip_drift_angle_deg', float('nan')):.1f}°</td></tr>" for v in result["vertical"])
+    yaw_rows = "".join(
+        f"<tr><td>{step}</td><td>{y['yaw_deg']:+.1f}°</td><td>{y['path_m']:.2f} m</td><td>{y['fit_rms_cm']:.1f} cm</td></tr>"
+        for step, y in (result.get("yaw") or {}).items())
     pivot_rows = "".join(
         f"<tr><td>{k}</td><td>{p['distance_cm']:.1f} cm</td><td>{p['up_cm']:+.1f}</td><td>{p['forward_cm']:+.1f}</td>"
         f"<td>{p['right_cm']:+.1f}</td><td>{p['fit_rms_mm']:.1f} mm</td></tr>" for k, p in (result.get("pivot") or {}).items())
@@ -533,6 +596,11 @@ should agree with the feet if the tilt is real.</p>
 <p>Hip drift is how far the hip tracker moves horizontally, relative to the head, as you go down. Squats push the hips
 back, so they drift a lot even with perfect calibration; straight-backed knee bends are the cleaner measure, and their
 drift angle should match the tracker tilt.</p>
+<h2>Tracker twist relative to the headset</h2>
+<table><tr><th>walk</th><th>twist (+ = counterclockwise from above)</th><th>distance</th><th>fit error</th></tr>{yaw_rows}</table>
+<p>The hip tracker and the headset follow the same path when you walk; any rotation between their paths is a twist
+between tracker space and headset space. Head sway adds a few centimeters of fit error, so the walks can disagree by a
+couple of degrees.</p>
 <h2>Head rotation pivot</h2>
 <table><tr><th>moves</th><th>distance</th><th>up</th><th>forward</th><th>right</th><th>fit error</th></tr>{pivot_rows}</table>
 <h2>Devices</h2>

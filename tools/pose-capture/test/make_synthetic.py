@@ -67,12 +67,13 @@ def main():
     parser.add_argument("out")
     parser.add_argument("--pitch", type=float, default=4.0, help="tracker space tilt about X (deg)")
     parser.add_argument("--roll", type=float, default=-2.0, help="tracker space tilt about Z (deg)")
+    parser.add_argument("--yaw", type=float, default=0.0, help="tracker space turn about Y (deg, counterclockwise from above)")
     parser.add_argument("--gap", type=float, default=GAP, help="seconds between steps (spoken prompts)")
     args = parser.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(1)
-    error_rotation = rx(math.radians(args.pitch)) @ rz(math.radians(args.roll))
+    error_rotation = ry(math.radians(args.yaw)) @ rx(math.radians(args.pitch)) @ rz(math.radians(args.roll))
     error_translation = np.array([0.03, 0.01, -0.02])
 
     t0 = 1_800_000_000.0
