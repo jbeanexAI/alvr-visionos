@@ -326,10 +326,67 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     @MainActor func start() {
+        if ALVRClientApp.gStore.settings.enableFaceCaptureServer {
+            FaceCaptureServer.shared.onRecalibrate = { [weak self] in
+                self?.resetCalibration()
+            }
+            FaceCaptureServer.shared.start()
+        }
         sessionQueue.async {
             guard !self.session.isRunning else { return }
             self.session.startRunning()
         }
+    }
+
+    /// Restores the initial neutral-face baselines so the next ~30 frames are resampled.
+    func resetCalibration() {
+        firstSampleMouthWidth = 0.35
+        firstSampleMouthWidthL = 0.35*0.5
+        firstSampleMouthWidthR = 0.35*0.5
+        firstSampleMouthCenterX = 0.5
+        firstSampleMouthCenterY = 0.0
+        firstSampleMouthMinX = 0.1
+        firstSampleMouthMaxX = 0.4
+        firstSampleEyeWidthL = CGFloat(0.35)
+        firstSampleEyeHeightL = CGFloat(0.25)
+        firstSampleEyeMinYL = CGFloat(0.25)
+        firstSampleEyeMaxYL = CGFloat(0.25)
+        firstSampleEyeWidthR = CGFloat(0.35)
+        firstSampleEyeHeightR = CGFloat(0.25)
+        firstSampleEyeMinYR = CGFloat(0.25)
+        firstSampleEyeMaxYR = CGFloat(0.25)
+        firstSampleEyeOpennessL = -100000.0
+        firstSampleEyeClosednessL = 1.0
+        firstSampleEyeOpennessR = -100000.0
+        firstSampleEyeClosednessR = 1.0
+        firstSampleEyeCornerMaxY = -100000.0
+        sampledInitialFace = false
+        frameIdx = 0
+    }
+
+    private func calibrationState() -> [String: Any] {
+        return [
+            "sampledInitialFace": sampledInitialFace,
+            "mouthWidth": firstSampleMouthWidth,
+            "mouthWidthL": firstSampleMouthWidthL,
+            "mouthWidthR": firstSampleMouthWidthR,
+            "mouthCenterX": firstSampleMouthCenterX,
+            "mouthCenterY": firstSampleMouthCenterY,
+            "mouthMinX": firstSampleMouthMinX,
+            "mouthMaxX": firstSampleMouthMaxX,
+            "eyeWidthL": Double(firstSampleEyeWidthL),
+            "eyeHeightL": Double(firstSampleEyeHeightL),
+            "eyeMinYL": Double(firstSampleEyeMinYL),
+            "eyeMaxYL": Double(firstSampleEyeMaxYL),
+            "eyeWidthR": Double(firstSampleEyeWidthR),
+            "eyeHeightR": Double(firstSampleEyeHeightR),
+            "eyeMinYR": Double(firstSampleEyeMinYR),
+            "eyeMaxYR": Double(firstSampleEyeMaxYR),
+            "eyeOpennessL": Double(firstSampleEyeOpennessL),
+            "eyeClosednessL": Double(firstSampleEyeClosednessL),
+            "eyeOpennessR": Double(firstSampleEyeOpennessR),
+            "eyeClosednessR": Double(firstSampleEyeClosednessR),
+        ]
     }
 
     @MainActor func stop() {
@@ -415,6 +472,11 @@ final class CameraModel: NSObject, ObservableObject {
             return CGPoint(x: s.x / CGFloat(pts.count), y: s.y / CGFloat(pts.count))
         }
 
+        // Vision calls this synchronously from perform(), so this is still the frame it analyzed;
+        // by the time the main-actor task runs, the capture queue may have replaced it.
+        let analyzedPixelBuffer = self.currentCroppedPixelbuffer
+        let analyzedFrameIndex = self.frameIdx
+
         // Convert Vision normalized coordinates to image pixel coordinates
         // We assume the pixel buffer orientation used above (.leftMirrored) and size from the latest frame.
         Task { @MainActor in
@@ -479,6 +541,7 @@ final class CameraModel: NSObject, ObservableObject {
 
             // Compute blendshapes from the first face if available (heuristic approximations)
             var newBlendShapes: [String: Float] = [:]
+            var debugMetrics: [String: Double] = [:]
             if let first = results.first, let lm = first.landmarks {
                 func clamp01(_ v: CGFloat) -> CGFloat { max(0, min(1, v)) }
                 func clamp01(_ v: Float) -> Float { max(0, min(1, v)) }
@@ -558,6 +621,10 @@ final class CameraModel: NSObject, ObservableObject {
                 let ipdScale = CGFloat(EventHandler.shared.lastIpd) / dist(avg(leftEyeIntermediate), avg(rightEyeIntermediate))
                 let faceW = max(0.00001, bb.width * ipdScale)
                 let faceH = max(0.00001, bb.height * ipdScale)
+                debugMetrics["faceRoll"] = Double(faceRoll)
+                debugMetrics["ipdScale"] = Double(ipdScale)
+                debugMetrics["faceW"] = Double(faceW)
+                debugMetrics["faceH"] = Double(faceH)
 
                 let innerImg = inner.map { faceToImage($0, bb: bb, scale: ipdScale) }
                 let outerImg = outer.map { faceToImage($0, bb: bb, scale: ipdScale) }
@@ -600,6 +667,12 @@ final class CameraModel: NSObject, ObservableObject {
                 
                 let faceCenterX = avg(outerImg).x
                 let noseHeight = (noseCrestImg.isEmpty ? 0 : (noseCrestImg.max(by: { $0.y < $1.y })!.y - noseCrestImg.min(by: { $0.y < $1.y })!.y))
+                let outerLipHeight = (outerImg.isEmpty ? 0 : (outerImg.max(by: { $0.y < $1.y })!.y - outerImg.min(by: { $0.y < $1.y })!.y))
+                debugMetrics["mouthHeightOverFaceH"] = Double(mouthHeight / faceH)
+                debugMetrics["outerLipHeightOverFaceH"] = Double(outerLipHeight / faceH)
+                debugMetrics["mouthWidthOverFaceW"] = Double(mouthWidth / faceW)
+                debugMetrics["mouthWidthLOverFaceW"] = Double(mouthWidthL / faceW)
+                debugMetrics["mouthWidthROverFaceW"] = Double(mouthWidthR / faceW)
                 
                 //print(eyeWidthL, eyeCenterDist, eyeWidthL/faceW)
 
@@ -778,6 +851,10 @@ final class CameraModel: NSObject, ObservableObject {
                 let rEyeOpenedRaw: Float = Float(computeEyeOpenness(landmark: lm.rightEye))
                 let lEyeOpened = norm((lEyeOpenedRaw - self.firstSampleEyeClosednessL) / self.firstSampleEyeOpennessL)
                 let rEyeOpened = norm((rEyeOpenedRaw - self.firstSampleEyeClosednessR) / self.firstSampleEyeOpennessR)
+                debugMetrics["lEyeOpenedRaw"] = Double(lEyeOpenedRaw)
+                debugMetrics["rEyeOpenedRaw"] = Double(rEyeOpenedRaw)
+                debugMetrics["lEyeOpened"] = Double(lEyeOpened)
+                debugMetrics["rEyeOpened"] = Double(rEyeOpened)
                 
                 if lEyeOpenedRaw < self.firstSampleEyeClosednessL {
                     self.firstSampleEyeClosednessL = lEyeOpenedRaw
@@ -794,6 +871,8 @@ final class CameraModel: NSObject, ObservableObject {
                 }
                 let lEyeClosedOrLookingDown = CGFloat(eyeLidClosed(lEyeImg, lPupilImg))
                 let rEyeClosedOrLookingDown = CGFloat(eyeLidClosed(rEyeImg, rPupilImg))
+                debugMetrics["lEyeClosedOrLookingDown"] = Double(lEyeClosedOrLookingDown)
+                debugMetrics["rEyeClosedOrLookingDown"] = Double(rEyeClosedOrLookingDown)
                 
                 let lEyeUnopened: Float = 1.0 - lEyeOpened
                 let rEyeUnopened: Float = 1.0 - rEyeOpened
@@ -819,6 +898,8 @@ final class CameraModel: NSObject, ObservableObject {
                 }
                 lEyeClosedRaw *= 3.0
                 rEyeClosedRaw *= 3.0
+                debugMetrics["lEyeClosedRaw"] = Double(lEyeClosedRaw)
+                debugMetrics["rEyeClosedRaw"] = Double(rEyeClosedRaw)
 
                 let lEyeClosed = CGFloat(norm(CGFloat(lEyeClosedRaw)))
                 let rEyeClosed = CGFloat(norm(CGFloat(rEyeClosedRaw)))
@@ -988,6 +1069,26 @@ final class CameraModel: NSObject, ObservableObject {
                 else {
                     print("Failed to map:", shape.key)
                 }
+            }
+
+            if let analyzedPixelBuffer, FaceCaptureServer.shared.isRunning {
+                var state: [String: Any] = [
+                    "frame_index": analyzedFrameIndex,
+                    "unix_time": Date().timeIntervalSince1970,
+                    "image_width": CVPixelBufferGetWidth(analyzedPixelBuffer),
+                    "image_height": CVPixelBufferGetHeight(analyzedPixelBuffer),
+                    "mirrored": true,
+                    "ipd": Double(EventHandler.shared.lastIpd),
+                    "fb_valid": WorldTracker.shared.fbFaceTrackingValid,
+                    "blendshapes": newBlendShapes.mapValues { Double($0) },
+                    "fb70": WorldTracker.shared.fbFaceTracking.map { Double($0) },
+                    "metrics": debugMetrics,
+                    "calibration": self.calibrationState(),
+                ]
+                if let face = results.first {
+                    state["face"] = FaceCaptureServer.describe(face)
+                }
+                FaceCaptureServer.shared.publish(pixelBuffer: analyzedPixelBuffer, frameIndex: analyzedFrameIndex, state: state)
             }
         }
     }
