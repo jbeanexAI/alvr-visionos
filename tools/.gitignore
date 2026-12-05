@@ -6,3 +6,5 @@ desktop-face/calibration*.json
 face-capture/pc-agent-token
 face-capture/agent-token.txt
 face-capture/sessions/
+pose-capture/recordings/
+pose-capture/pose_recorder.log
