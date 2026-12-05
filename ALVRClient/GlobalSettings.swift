@@ -8,7 +8,7 @@ import Foundation
 import SwiftUI
 
 struct GlobalSettings: Codable {
-    var keepSteamVRCenter: Bool = false
+    var keepSteamVRCenter: Bool = true
     var showHandsOverlaid: Bool = false
     var disablePersistentSystemOverlays: Bool = true
     var enableDoubleTapForHands: Bool = false

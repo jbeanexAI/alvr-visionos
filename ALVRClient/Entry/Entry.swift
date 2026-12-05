@@ -111,7 +111,12 @@ struct Entry: View {
                     .toggleStyle(.switch)
                   
                     Toggle(isOn: $gStore.settings.keepSteamVRCenter) {
-                        Text("Crown Button long-press ignored by SteamVR")
+                        VStack(alignment: .leading) {
+                            Text("Keep SteamVR's center fixed (keeps Space Calibrator aligned)")
+                            Text("Recentering with the Digital Crown won't move SteamVR. To set a new center, recenter three times in a row.")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        }
                     }
                     .toggleStyle(.switch)
                     
