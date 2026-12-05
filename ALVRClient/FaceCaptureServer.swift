@@ -9,7 +9,8 @@
 //  GET  /state.json    latest analysis (landmarks, blendshapes, fb70, metrics, calibration)
 //  GET  /frame.jpg     latest analyzed frame (?quality=0.92&maxw=1920), also /frame.png
 //  GET  /capture       frame + state from the same analysis as JSON (?format=jpg|png&quality=&maxw=)
-//  GET  /stream.mjpg   live MJPEG preview (?fps=10&maxw=960)
+//  GET  /stream.mjpg   live MJPEG stream of each newly analyzed frame (?fps=30&maxw=640&quality=0.8); parts carry
+//                      X-Frame-Index and X-Unix-Time (capture time) headers
 //  POST /recalibrate   resets the neutral-face calibration so it is resampled
 //
 
@@ -57,7 +58,9 @@ final class FaceCaptureServer {
         guard listener == nil else { return }
 
         do {
-            let parameters = NWParameters.tcp
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            let parameters = NWParameters(tls: nil, tcp: tcpOptions)
             parameters.allowLocalEndpointReuse = true
             let newListener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: Self.port)!)
             newListener.service = NWListener.Service(name: "ALVR Face Capture", type: Self.bonjourType)
@@ -214,7 +217,7 @@ final class FaceCaptureServer {
                 GET  /frame.jpg   (?quality=0.92&maxw=1920)
                 GET  /frame.png
                 GET  /capture     (?format=jpg|png&quality=0.92&maxw=1920)
-                GET  /stream.mjpg (?fps=10&maxw=960)
+                GET  /stream.mjpg (?fps=30&maxw=640&quality=0.8)
                 POST /recalibrate
 
                 """)
@@ -258,8 +261,9 @@ final class FaceCaptureServer {
                 ] as [String: Any],
             ])
         case ("GET", "/stream.mjpg"):
-            let fps = min(max(Double(query["fps"] ?? "") ?? 10.0, 1.0), 30.0)
-            streamMJPEG(on: connection, interval: 1.0 / fps, maxWidth: maxWidth ?? 960)
+            let fps = min(max(Double(query["fps"] ?? "") ?? 30.0, 1.0), 60.0)
+            let streamQuality = min(max(Double(query["quality"] ?? "") ?? 0.8, 0.1), 1.0)
+            streamMJPEG(on: connection, minInterval: 1.0 / fps, maxWidth: maxWidth ?? 640, quality: streamQuality)
         case ("GET", "/recalibrate"), ("POST", "/recalibrate"):
             DispatchQueue.main.async { [weak self] in
                 self?.onRecalibrate?()
@@ -320,41 +324,63 @@ final class FaceCaptureServer {
         return ciContext.jpegRepresentation(of: image, colorSpace: colorSpace, options: [qualityKey: quality])
     }
 
-    private func streamMJPEG(on connection: NWConnection, interval: Double, maxWidth: Int) {
+    private struct StreamState {
         let boundary = "alvrfaceframe"
-        let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=\(boundary)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        let minInterval: Double
+        let maxWidth: Int
+        let quality: Double
+        var lastFrameIndex = -1
+        var lastSentAt: CFTimeInterval = 0
+    }
+
+    private func streamMJPEG(on connection: NWConnection, minInterval: Double, maxWidth: Int, quality: Double) {
+        let stream = StreamState(minInterval: minInterval, maxWidth: maxWidth, quality: quality)
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=\(stream.boundary)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
         connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
             guard error == nil else {
                 connection.cancel()
                 return
             }
-            self?.sendMJPEGFrame(on: connection, boundary: boundary, interval: interval, maxWidth: maxWidth, lastFrameIndex: -1)
+            self?.sendMJPEGFrame(on: connection, stream: stream)
         })
     }
 
-    private func sendMJPEGFrame(on connection: NWConnection, boundary: String, interval: Double, maxWidth: Int, lastFrameIndex: Int) {
+    /// Sends each newly published frame as soon as it exists, at most once per `minInterval`. Frames published while a
+    /// send is in flight are skipped, so a slow client never builds up a backlog.
+    private func sendMJPEGFrame(on connection: NWConnection, stream: StreamState) {
         guard isRunning else {
             connection.cancel()
             return
         }
-        guard let snapshot = currentSnapshot(), snapshot.frameIndex != lastFrameIndex,
-              let jpeg = encode(snapshot.pixelBuffer, format: "jpg", quality: 0.7, maxWidth: maxWidth) else {
-            queue.asyncAfter(deadline: .now() + interval) { [weak self] in
-                self?.sendMJPEGFrame(on: connection, boundary: boundary, interval: interval, maxWidth: maxWidth, lastFrameIndex: lastFrameIndex)
+        let now = CACurrentMediaTime()
+        // 0.8 lets frames that arrive slightly early through, so capture jitter doesn't drop frames at the fps cap.
+        guard let snapshot = currentSnapshot(), snapshot.frameIndex != stream.lastFrameIndex,
+              now - stream.lastSentAt >= stream.minInterval * 0.8,
+              let jpeg = encode(snapshot.pixelBuffer, format: "jpg", quality: stream.quality, maxWidth: stream.maxWidth) else {
+            queue.asyncAfter(deadline: .now() + 0.005) { [weak self] in
+                self?.sendMJPEGFrame(on: connection, stream: stream)
             }
             return
         }
-        var part = Data("--\(boundary)\r\nContent-Type: image/jpeg\r\nContent-Length: \(jpeg.count)\r\n\r\n".utf8)
+        var partHeader = "--\(stream.boundary)\r\nContent-Type: image/jpeg\r\nContent-Length: \(jpeg.count)\r\n"
+        partHeader += "X-Frame-Index: \(snapshot.frameIndex)\r\n"
+        if let captureTime = snapshot.state["unix_time"] as? Double {
+            partHeader += "X-Unix-Time: \(String(format: "%.6f", captureTime))\r\n"
+        }
+        partHeader += "\r\n"
+        var part = Data(partHeader.utf8)
         part.append(jpeg)
         part.append(Data("\r\n".utf8))
+
+        var next = stream
+        next.lastFrameIndex = snapshot.frameIndex
+        next.lastSentAt = now
         connection.send(content: part, completion: .contentProcessed { [weak self] error in
             guard error == nil else {
                 connection.cancel()
                 return
             }
-            self?.queue.asyncAfter(deadline: .now() + interval) { [weak self] in
-                self?.sendMJPEGFrame(on: connection, boundary: boundary, interval: interval, maxWidth: maxWidth, lastFrameIndex: snapshot.frameIndex)
-            }
+            self?.sendMJPEGFrame(on: connection, stream: next)
         })
     }
 

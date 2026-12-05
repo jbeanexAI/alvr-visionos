@@ -286,6 +286,13 @@ struct Entry: View {
                                 .font(.system(size: 10))
                         }
                         .toggleStyle(.switch)
+
+                        Toggle(isOn: $gStore.settings.faceAnalysisOnDesktop) {
+                            Text("Analyze Face on Desktop (Debug)")
+                            Text("*Streams every Persona camera frame to the desktop face tracker instead of analyzing it on the headset. Requires Persona face tracking.")
+                                .font(.system(size: 10))
+                        }
+                        .toggleStyle(.switch)
                         
                         Toggle(isOn: $gStore.settings.enableProgressive) {
                             Text("Enable progressive mode (use Digital Crown)")

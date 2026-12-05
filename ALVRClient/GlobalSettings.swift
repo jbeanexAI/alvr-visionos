@@ -30,6 +30,7 @@ struct GlobalSettings: Codable {
     var enablePersonaFaceTracking = false
     var showFaceTrackingDebug = false
     var enableFaceCaptureServer = false
+    var faceAnalysisOnDesktop = false
     var enableProgressive = false
     var lastUsedAppVersion = "never launched"
     var chaperoneDistanceCm: Int = 0
@@ -63,6 +64,7 @@ struct GlobalSettings: Codable {
         self.enablePersonaFaceTracking = try container.decodeIfPresent(Bool.self, forKey: .enablePersonaFaceTracking) ?? self.enablePersonaFaceTracking
         self.showFaceTrackingDebug = try container.decodeIfPresent(Bool.self, forKey: .showFaceTrackingDebug) ?? self.showFaceTrackingDebug
         self.enableFaceCaptureServer = try container.decodeIfPresent(Bool.self, forKey: .enableFaceCaptureServer) ?? self.enableFaceCaptureServer
+        self.faceAnalysisOnDesktop = try container.decodeIfPresent(Bool.self, forKey: .faceAnalysisOnDesktop) ?? self.faceAnalysisOnDesktop
         self.enableProgressive = try container.decodeIfPresent(Bool.self, forKey: .enableProgressive) ?? self.enableProgressive
         self.lastUsedAppVersion = try container.decodeIfPresent(String.self, forKey: .lastUsedAppVersion) ?? self.lastUsedAppVersion
         self.chaperoneDistanceCm = try container.decodeIfPresent(Int.self, forKey: .chaperoneDistanceCm) ?? self.chaperoneDistanceCm
