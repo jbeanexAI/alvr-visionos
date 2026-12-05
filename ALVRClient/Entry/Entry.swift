@@ -279,6 +279,13 @@ struct Entry: View {
                                 .font(.system(size: 10))
                         }
                         .toggleStyle(.switch)
+
+                        Toggle(isOn: $gStore.settings.enableFaceCaptureServer) {
+                            Text("Face Capture Server for Tuning (Debug)")
+                            Text("*Serves Persona camera frames and face tracking values on the local network, port \(String(FaceCaptureServer.port)). Requires Persona face tracking.")
+                                .font(.system(size: 10))
+                        }
+                        .toggleStyle(.switch)
                         
                         Toggle(isOn: $gStore.settings.enableProgressive) {
                             Text("Enable progressive mode (use Digital Crown)")
