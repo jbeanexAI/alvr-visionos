@@ -8,8 +8,16 @@
 // Configuration settings file format documentation can be found at:
 // https://help.apple.com/xcode/#/dev745c5c974
 
-DEVELOPMENT_TEAM = 3D7RY439N
-PRODUCT_BUNDLE_IDENTIFIER = alvr.client
+// Signing team and app identity, shared by the app and the eye tracking broadcast extension. To install your own build
+// next to another ALVR (App Store, TestFlight or another build), set all three in Override.xcconfig (gitignored), e.g.
+//   DEVELOPMENT_TEAM = ABCDE12345
+//   ALVR_BUNDLE_ID = com.example.alvr.dev
+//   ALVR_DISPLAY_NAME = ALVR Dev
+// The extension becomes $(ALVR_BUNDLE_ID).ALVREyeBroadcast and the app group group.$(ALVR_BUNDLE_ID).ALVR.
+DEVELOPMENT_TEAM = A2R992S5N3
+ALVR_BUNDLE_ID = alvr.client
+ALVR_DISPLAY_NAME = ALVR
+PRODUCT_BUNDLE_IDENTIFIER = $(ALVR_BUNDLE_ID)
 
 #include? "AppStore.xcconfig"
 #include? "Override.xcconfig"

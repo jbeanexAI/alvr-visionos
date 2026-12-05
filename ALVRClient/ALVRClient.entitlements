@@ -6,7 +6,7 @@
 	<true/>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.alvr.client.ALVR</string>
+		<string>group.$(ALVR_BUNDLE_ID).ALVR</string>
 	</array>
 </dict>
 </plist>
