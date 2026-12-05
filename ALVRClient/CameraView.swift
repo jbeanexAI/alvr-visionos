@@ -326,7 +326,8 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     @MainActor func start() {
-        if ALVRClientApp.gStore.settings.enableFaceCaptureServer {
+        let settings = ALVRClientApp.gStore.settings
+        if settings.enableFaceCaptureServer || settings.faceAnalysisOnDesktop {
             FaceCaptureServer.shared.onRecalibrate = { [weak self] in
                 self?.resetCalibration()
             }
@@ -1222,6 +1223,21 @@ nonisolated extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         
         self.frameIdx += 1
+
+        if ALVRClientApp.gStore.settings.faceAnalysisOnDesktop {
+            // The desktop tracker is the only face data source in this mode, so nothing is sent through ALVR.
+            WorldTracker.shared.fbFaceTrackingValid = false
+            FaceCaptureServer.shared.publish(pixelBuffer: pixelBuffer, frameIndex: self.frameIdx, state: [
+                "frame_index": self.frameIdx,
+                "unix_time": Date().timeIntervalSince1970,
+                "image_width": CVPixelBufferGetWidth(pixelBuffer),
+                "image_height": CVPixelBufferGetHeight(pixelBuffer),
+                "mirrored": true,
+                "analysis": "desktop",
+            ])
+            return
+        }
+
         if (self.frameIdx & 1) != 1 {
             return
         }
