@@ -1,0 +1,504 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["mediapipe==0.10.35", "numpy", "zeroconf>=0.130"]
+# ///
+"""Desktop face tracker for the ALVR visionOS client.
+
+With "Analyze Face on Desktop" on, the headset streams its Persona camera frames (GET /stream.mjpg, port 9960).
+This estimates Apple's 52 ARKit blendshapes from each frame with MediaPipe Face Landmarker and sends them, with eye
+gaze, to VRCFaceTracking's ALVR module (UDP 127.0.0.1:41463). Turn ALVR's own "Eye and face tracking" output off so
+the two don't fight over the module.
+
+  python desktop_face.py [--headset IP] [--show]
+
+The neutral face is calibrated from the first ~2 s of tracking and saved to calibration.json; hold a relaxed face
+when the tracker starts. Console keys: c = recalibrate, q = quit. GET /state.json and POST /recalibrate on the
+status port (9962) do the same remotely.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import math
+import os
+import socket
+import statistics
+import struct
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import cv2
+import mediapipe as mp
+import numpy as np
+from mediapipe.tasks import python as mp_tasks
+from mediapipe.tasks.python import vision
+
+HERE = Path(__file__).resolve().parent
+MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+HEADSET_PORT = 9960
+VRCFT_ADDRESS = ("127.0.0.1", 0xA1F7)
+
+# Order of the "FacePico" block in VRCFT-ALVR (PicoFaceTracking.cs). The module reads 72 floats: these 52 plus 20
+# visemes, which are sent as zeros.
+PICO_ORDER = [
+    "eyeLookDownLeft", "noseSneerLeft", "eyeLookInLeft", "browInnerUp", "browDownRight", "mouthClose",
+    "mouthLowerDownRight", "jawOpen", "mouthUpperUpRight", "mouthShrugUpper", "mouthFunnel", "eyeLookInRight",
+    "eyeLookDownRight", "noseSneerRight", "mouthRollUpper", "jawRight", "browDownLeft", "mouthShrugLower",
+    "mouthRollLower", "mouthSmileLeft", "mouthPressLeft", "mouthSmileRight", "mouthPressRight", "mouthDimpleRight",
+    "mouthLeft", "jawForward", "eyeSquintLeft", "mouthFrownLeft", "eyeBlinkLeft", "cheekSquintLeft",
+    "browOuterUpLeft", "eyeLookUpLeft", "jawLeft", "mouthStretchLeft", "mouthPucker", "eyeLookUpRight",
+    "browOuterUpRight", "cheekSquintRight", "eyeBlinkRight", "mouthUpperUpLeft", "mouthFrownRight", "eyeSquintRight",
+    "mouthStretchRight", "cheekPuff", "eyeLookOutLeft", "eyeLookOutRight", "eyeWideRight", "eyeWideLeft",
+    "mouthRight", "mouthDimpleLeft", "mouthLowerDownLeft", "tongueOut",
+]
+PICO_VISEME_COUNT = 20
+
+DEFAULT_TUNING = {
+    # Output = clamp((raw - neutral) / (1 - neutral) * gain). MediaPipe rarely drives blinks past ~0.8.
+    "gain": {"eyeBlinkLeft": 1.25, "eyeBlinkRight": 1.25},
+    # One Euro filter per group: min_cutoff (Hz) sets steady-state smoothing, beta how fast it opens up on motion.
+    "smoothing": {
+        "eyelids": {"min_cutoff": 4.0, "beta": 0.5},
+        "gaze": {"min_cutoff": 2.0, "beta": 0.3},
+        "brows": {"min_cutoff": 1.5, "beta": 0.1},
+        "mouth": {"min_cutoff": 2.5, "beta": 0.2},
+    },
+    # Gaze angle at a blendshape value of 1.0.
+    "gaze_max_deg": {"horizontal": 30.0, "vertical": 25.0},
+    "calibration_seconds": 2.0,
+}
+
+
+def shape_group(name: str) -> str:
+    if name.startswith("eyeLook"):
+        return "gaze"
+    if name.startswith(("eyeBlink", "eyeSquint", "eyeWide")):
+        return "eyelids"
+    if name.startswith("brow"):
+        return "brows"
+    return "mouth"
+
+
+class OneEuro:
+    def __init__(self, min_cutoff: float, beta: float, d_cutoff: float = 1.0):
+        self.min_cutoff, self.beta, self.d_cutoff = min_cutoff, beta, d_cutoff
+        self.x = self.dx = self.t = None
+
+    @staticmethod
+    def _alpha(cutoff: float, dt: float) -> float:
+        tau = 1.0 / (2 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def __call__(self, x: float, t: float) -> float:
+        if self.t is None or t <= self.t:
+            self.x, self.dx, self.t = x, 0.0, t
+            return x
+        dt = t - self.t
+        dx = (x - self.x) / dt
+        self.dx += self._alpha(self.d_cutoff, dt) * (dx - self.dx)
+        cutoff = self.min_cutoff + self.beta * abs(self.dx)
+        self.x += self._alpha(cutoff, dt) * (x - self.x)
+        self.t = t
+        return self.x
+
+
+# ---------------------------------------------------------------- headset stream
+
+def discover_headset(timeout: float = 3.0) -> str | None:
+    try:
+        from zeroconf import ServiceBrowser, Zeroconf
+    except ImportError:
+        return None
+    found: list[str] = []
+
+    class Listener:
+        def add_service(self, zc, type_, name):
+            info = zc.get_service_info(type_, name, timeout=2000)
+            if info:
+                found.extend(f"{a}:{info.port}" for a in info.parsed_addresses() if ":" not in a)
+
+        def update_service(self, *args):
+            pass
+
+        def remove_service(self, *args):
+            pass
+
+    zc = Zeroconf()
+    try:
+        ServiceBrowser(zc, "_alvrface._tcp.local.", Listener())
+        deadline = time.time() + timeout
+        while not found and time.time() < deadline:
+            time.sleep(0.1)
+    finally:
+        zc.close()
+    return found[0] if found else None
+
+
+class FrameReader(threading.Thread):
+    """Reads the MJPEG stream and keeps only the newest frame, so a slow consumer never adds latency."""
+
+    def __init__(self, headset: str | None, fps: int, max_width: int, quality: float):
+        super().__init__(daemon=True)
+        self.headset, self.fps, self.max_width, self.quality = headset, fps, max_width, quality
+        self.cond = threading.Condition()
+        self.frame: tuple[bytes, int, float | None, float] | None = None
+        self.connected_to: str | None = None
+        self.received = 0
+        self.stop = False
+
+    def latest(self, after_index: int, timeout: float):
+        with self.cond:
+            self.cond.wait_for(lambda: self.frame is not None and self.frame[1] != after_index, timeout)
+            return self.frame if self.frame and self.frame[1] != after_index else None
+
+    def run(self):
+        backoff = 1.0
+        while not self.stop:
+            target = self.headset or os.environ.get("ALVR_FACE_HEADSET") or discover_headset()
+            if not target:
+                print("Waiting for the headset (Bonjour _alvrface._tcp); is 'Analyze Face on Desktop' on?", flush=True)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 10.0)
+                continue
+            host, _, port = target.partition(":")
+            try:
+                self._read_stream(host, int(port or HEADSET_PORT))
+                backoff = 1.0
+            except (OSError, http.client.HTTPException, ValueError) as error:
+                print(f"Stream from {target} ended: {error}", flush=True)
+            self.connected_to = None
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 10.0)
+
+    def _read_stream(self, host: str, port: int):
+        connection = http.client.HTTPConnection(host, port, timeout=5)
+        connection.request("GET", f"/stream.mjpg?fps={self.fps}&maxw={self.max_width}&quality={self.quality}")
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError(f"HTTP {response.status}: {response.read(200)!r}")
+        self.connected_to = f"{host}:{port}"
+        print(f"Streaming from {self.connected_to}", flush=True)
+        stream = response.fp
+        while not self.stop:
+            line = stream.readline()
+            if not line:
+                raise ValueError("stream closed")
+            if not line.startswith(b"--alvrfaceframe"):
+                continue
+            headers = {}
+            while True:
+                header = stream.readline().strip()
+                if not header:
+                    break
+                name, _, value = header.decode("latin-1").partition(":")
+                headers[name.strip().lower()] = value.strip()
+            data = stream.read(int(headers["content-length"]))
+            stream.readline()
+            capture_time = float(headers["x-unix-time"]) if "x-unix-time" in headers else None
+            with self.cond:
+                self.frame = (data, int(headers.get("x-frame-index", self.received)), capture_time, time.time())
+                self.received += 1
+                self.cond.notify_all()
+
+
+# ---------------------------------------------------------------- tracking
+
+class Calibration:
+    def __init__(self, path: Path, seconds: float):
+        self.path, self.seconds = path, seconds
+        self.neutral: dict[str, float] = {}
+        self.samples: dict[str, list[float]] = {}
+        self.collect_until: float | None = None
+        if path.exists():
+            self.neutral = json.loads(path.read_text()).get("neutral", {})
+            print(f"Loaded neutral calibration from {path.name}", flush=True)
+
+    @property
+    def collecting(self) -> bool:
+        return self.collect_until is not None
+
+    def start(self):
+        self.samples = {}
+        self.collect_until = time.time() + self.seconds
+        print(f"Calibrating: hold a relaxed, neutral face for {self.seconds:.0f} s", flush=True)
+
+    def add(self, raw: dict[str, float]):
+        for name, value in raw.items():
+            self.samples.setdefault(name, []).append(value)
+        if time.time() >= self.collect_until:
+            self.neutral = {name: statistics.median(values) for name, values in self.samples.items()}
+            self.collect_until = None
+            self.path.write_text(json.dumps({"neutral": self.neutral, "saved": time.time()}, indent=1))
+            print("Calibration saved", flush=True)
+
+    def apply(self, name: str, value: float, gain: float) -> float:
+        base = min(self.neutral.get(name, 0.0), 0.95)
+        return min(max((value - base) / (1.0 - base) * gain, 0.0), 1.0)
+
+
+def gaze_quaternion(yaw_right: float, pitch_up: float) -> list[float]:
+    """Head-relative eye rotation (x, y, z, w) in OpenXR axes; VRCFT-ALVR turns it back into (yaw, pitch)."""
+    sy, cy = math.sin(-yaw_right / 2), math.cos(-yaw_right / 2)
+    sx, cx = math.sin(pitch_up / 2), math.cos(pitch_up / 2)
+    return [cy * sx, sy * cx, -sy * sx, cy * cx]
+
+
+class Tracker:
+    def __init__(self, args, tuning: dict):
+        model = Path(args.model)
+        if not model.exists():
+            print(f"Downloading {MODEL_URL}", flush=True)
+            urllib.request.urlretrieve(MODEL_URL, model)
+        options = vision.FaceLandmarkerOptions(
+            base_options=mp_tasks.BaseOptions(model_asset_path=str(model)),
+            running_mode=vision.RunningMode.VIDEO,
+            num_faces=1,
+            output_face_blendshapes=True,
+            min_face_detection_confidence=0.5,
+            min_face_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+        self.landmarker = vision.FaceLandmarker.create_from_options(options)
+        self.unmirror = not args.keep_mirrored
+        self.tuning = tuning
+        self.calibration = Calibration(Path(args.calibration), tuning["calibration_seconds"])
+        self.filters = {name: OneEuro(**tuning["smoothing"][shape_group(name)]) for name in PICO_ORDER}
+        self.output = {name: 0.0 for name in PICO_ORDER}
+        self.raw: dict[str, float] = {}
+        self.frame = None
+        self.landmarks = None
+        self.face_since: float | None = None
+        self.last_face = 0.0
+        self.start = time.monotonic()
+        self.last_timestamp_ms = -1
+
+    def process(self, jpeg: bytes) -> bool:
+        frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        if frame is None:
+            return False
+        if self.unmirror:
+            frame = cv2.flip(frame, 1)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        self.frame = frame
+        # VIDEO mode rejects timestamps that don't strictly increase.
+        timestamp_ms = max(int((time.monotonic() - self.start) * 1000), self.last_timestamp_ms + 1)
+        self.last_timestamp_ms = timestamp_ms
+        result = self.landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), timestamp_ms)
+        now = time.time()
+        if not result.face_blendshapes:
+            self.landmarks = None
+            self.face_since = None
+            if now - self.last_face > 0.3:
+                for name in self.output:
+                    self.output[name] *= 0.8
+            return False
+
+        self.landmarks = result.face_landmarks[0]
+        self.raw = {c.category_name: float(c.score) for c in result.face_blendshapes[0] if c.category_name != "_neutral"}
+        self.last_face = now
+        if self.face_since is None:
+            self.face_since = now
+        if not self.calibration.neutral and not self.calibration.collecting and now - self.face_since > 1.0:
+            self.calibration.start()
+        if self.calibration.collecting:
+            self.calibration.add(self.raw)
+
+        gains = self.tuning["gain"]
+        for name in PICO_ORDER:
+            value = self.calibration.apply(name, self.raw.get(name, 0.0), gains.get(name, 1.0))
+            self.output[name] = self.filters[name](value, now)
+        return True
+
+    def gaze(self) -> tuple[list[float], list[float]]:
+        o, limits = self.output, self.tuning["gaze_max_deg"]
+        horizontal, vertical = math.radians(limits["horizontal"]), math.radians(limits["vertical"])
+        left = gaze_quaternion((o["eyeLookInLeft"] - o["eyeLookOutLeft"]) * horizontal,
+                               (o["eyeLookUpLeft"] - o["eyeLookDownLeft"]) * vertical)
+        right = gaze_quaternion((o["eyeLookOutRight"] - o["eyeLookInRight"]) * horizontal,
+                                (o["eyeLookUpRight"] - o["eyeLookDownRight"]) * vertical)
+        return left, right
+
+    def packet(self) -> bytes:
+        left, right = self.gaze()
+        face = [self.output[name] for name in PICO_ORDER] + [0.0] * PICO_VISEME_COUNT
+        return struct.pack(f"<8s8f8s{len(face)}f", b"EyesQuat", *left, *right, b"FacePico", *face)
+
+
+# ---------------------------------------------------------------- status server and console
+
+class Status:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.state: dict = {}
+        self.recalibrate_requested = False
+
+
+def serve_status(status: Status, port: int):
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, body: bytes, kind: str):
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path.split("?")[0] == "/state.json":
+                with status.lock:
+                    body = json.dumps(status.state).encode()
+                self._send(200, body, "application/json")
+            else:
+                self._send(404, b"not found\n", "text/plain")
+
+        def do_POST(self):
+            if self.path.split("?")[0] == "/recalibrate":
+                status.recalibrate_requested = True
+                self._send(200, b"recalibration requested\n", "text/plain")
+            else:
+                self._send(404, b"not found\n", "text/plain")
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"Status on http://0.0.0.0:{port}/state.json", flush=True)
+
+
+def read_key() -> str | None:
+    # Without an interactive console (started from a service or with redirected input) there are no keys to read.
+    try:
+        if os.name == "nt":
+            import msvcrt
+            return msvcrt.getwch().lower() if msvcrt.kbhit() else None
+        import select
+        if sys.stdin.isatty() and select.select([sys.stdin], [], [], 0)[0]:
+            return sys.stdin.readline().strip().lower()[:1] or None
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def draw_preview(tracker: Tracker, fps: float):
+    frame = tracker.frame.copy()
+    h, w = frame.shape[:2]
+    if tracker.landmarks:
+        for point in tracker.landmarks[::3]:
+            cv2.circle(frame, (int(point.x * w), int(point.y * h)), 1, (0, 255, 0), -1)
+    o = tracker.output
+    lines = [f"{fps:4.1f} fps  {'CALIBRATING' if tracker.calibration.collecting else ''}",
+             f"blink L {o['eyeBlinkLeft']:.2f} R {o['eyeBlinkRight']:.2f}",
+             f"jaw {o['jawOpen']:.2f}  smile L {o['mouthSmileLeft']:.2f} R {o['mouthSmileRight']:.2f}",
+             f"pucker {o['mouthPucker']:.2f}  funnel {o['mouthFunnel']:.2f}"]
+    for i, text in enumerate(lines):
+        cv2.putText(frame, text, (10, 24 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+    cv2.imshow("ALVR desktop face", frame)
+    return cv2.waitKey(1) & 0xFF
+
+
+def load_tuning(path: Path) -> dict:
+    tuning = json.loads(json.dumps(DEFAULT_TUNING))
+    if path.exists():
+        override = json.loads(path.read_text())
+        for key, value in override.items():
+            if isinstance(value, dict) and isinstance(tuning.get(key), dict):
+                tuning[key].update(value)
+            else:
+                tuning[key] = value
+    return tuning
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--headset", help="headset IP or IP:port (default: Bonjour discovery)")
+    parser.add_argument("--vrcft", default=f"{VRCFT_ADDRESS[0]}:{VRCFT_ADDRESS[1]}", help="VRCFT-ALVR module address")
+    parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--maxw", type=int, default=640, help="frame width requested from the headset")
+    parser.add_argument("--quality", type=float, default=0.8, help="JPEG quality requested from the headset")
+    parser.add_argument("--keep-mirrored", action="store_true", help="don't un-mirror the headset's selfie-view frames")
+    parser.add_argument("--model", default=str(HERE / "face_landmarker.task"))
+    parser.add_argument("--calibration", default=str(HERE / "calibration.json"))
+    parser.add_argument("--tuning", default=str(HERE / "tuning.json"), help="optional overrides for DEFAULT_TUNING")
+    parser.add_argument("--recalibrate", action="store_true", help="ignore the saved calibration")
+    parser.add_argument("--status-port", type=int, default=9962, help="0 disables the status server")
+    parser.add_argument("--show", action="store_true", help="show a preview window")
+    args = parser.parse_args()
+
+    if args.recalibrate:
+        Path(args.calibration).unlink(missing_ok=True)
+    tracker = Tracker(args, load_tuning(Path(args.tuning)))
+    host, _, port = args.vrcft.partition(":")
+    vrcft = (host, int(port))
+    sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    status = Status()
+    if args.status_port:
+        serve_status(status, args.status_port)
+    reader = FrameReader(args.headset, args.fps, args.maxw, args.quality)
+    reader.start()
+    print("Keys: c = recalibrate, q = quit", flush=True)
+
+    last_index, processed, faces, ages = -1, 0, 0, []
+    window_start = time.time()
+    fps = 0.0
+    try:
+        while True:
+            key = read_key()
+            if key == "q":
+                break
+            if key == "c" or status.recalibrate_requested:
+                status.recalibrate_requested = False
+                tracker.calibration.start()
+
+            item = reader.latest(last_index, timeout=0.5)
+            if item is None:
+                continue
+            jpeg, last_index, capture_time, received_at = item
+            had_face = tracker.process(jpeg)
+            sender.sendto(tracker.packet(), vrcft)
+            processed += 1
+            faces += had_face
+            if capture_time:
+                ages.append((time.time() - capture_time) * 1000)
+
+            with status.lock:
+                status.state = {
+                    "frame_index": last_index, "capture_time": capture_time, "processed_at": time.time(),
+                    "face": had_face, "calibrating": tracker.calibration.collecting,
+                    "raw": tracker.raw, "output": tracker.output, "neutral": tracker.calibration.neutral,
+                    "gaze": dict(zip(("left", "right"), tracker.gaze())), "stream": reader.connected_to,
+                }
+            if args.show and draw_preview(tracker, fps) == ord("q"):
+                break
+
+            elapsed = time.time() - window_start
+            if elapsed >= 2.0:
+                fps = processed / elapsed
+                o = tracker.output
+                age = "n/a"
+                if ages:
+                    median_age = statistics.median(ages)
+                    # The headset stamps frames with its own clock, so a skewed PC clock makes this meaningless.
+                    age = (f"{median_age:.0f} ms" if -50 < median_age < 2000
+                           else f"n/a (headset and PC clocks differ by {median_age / 1000:+.1f} s)")
+                print(f"{fps:4.1f} fps | face {faces / max(processed, 1):4.0%} | capture-to-send {age} | "
+                      f"blink L {o['eyeBlinkLeft']:.2f} R {o['eyeBlinkRight']:.2f} | jaw {o['jawOpen']:.2f} | "
+                      f"smile L {o['mouthSmileLeft']:.2f} R {o['mouthSmileRight']:.2f}", flush=True)
+                processed, faces, ages, window_start = 0, 0, [], time.time()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        reader.stop = True
+        for name in tracker.output:
+            tracker.output[name] = 0.0
+        sender.sendto(tracker.packet(), vrcft)
+
+
+if __name__ == "__main__":
+    main()

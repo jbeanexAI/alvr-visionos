@@ -1,0 +1,8 @@
+__pycache__/
+desktop-face/python/
+desktop-face/venv/
+desktop-face/face_landmarker.task
+desktop-face/calibration*.json
+face-capture/pc-agent-token
+face-capture/agent-token.txt
+face-capture/sessions/
