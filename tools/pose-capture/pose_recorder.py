@@ -190,7 +190,7 @@ class Recorder:
 
             vr.getDeviceToAbsoluteTrackingPose(openvr.TrackingUniverseStanding, 0, poses)
             now = time.time()
-            rows = []
+            rows, tracking = [], {}
             for index, pose in enumerate(poses):
                 if not pose.bDeviceIsConnected:
                     continue
@@ -199,6 +199,7 @@ class Recorder:
                     with self.lock:
                         self.devices[index] = description
                         self._write_devices()
+                tracking[index] = bool(pose.bPoseIsValid)
                 m = pose.mDeviceToAbsoluteTracking
                 w, x, y, z = quaternion(m)
                 v, a = pose.vVelocity, pose.vAngularVelocity
@@ -207,6 +208,9 @@ class Recorder:
                              f"{w:.6f}", f"{x:.6f}", f"{y:.6f}", f"{z:.6f}",
                              f"{v[0]:.4f}", f"{v[1]:.4f}", f"{v[2]:.4f}", f"{a[0]:.4f}", f"{a[1]:.4f}", f"{a[2]:.4f}"])
             with self.lock:
+                for index, valid in tracking.items():
+                    if index in self.devices:
+                        self.devices[index]["tracking"] = valid
                 self.samples += 1
                 if self.writer:
                     self.writer.writerows(rows)

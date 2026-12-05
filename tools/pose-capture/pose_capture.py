@@ -117,7 +117,8 @@ def say(text: str, enabled: bool) -> None:
 def describe_devices(status: dict) -> str:
     lines = []
     for d in status.get("devices", []):
-        lines.append(f"  [{d['index']}] {d['class']:<17} {d['tracking_system']:<14} {d['model']} {d['serial']}")
+        state = "" if d.get("tracking", True) else "  (not tracking)"
+        lines.append(f"  [{d['index']}] {d['class']:<17} {d['tracking_system']:<14} {d['model']} {d['serial']}{state}")
     return "\n".join(lines) or "  (none)"
 
 
@@ -128,8 +129,8 @@ def cmd_guided(args) -> None:
         sys.exit("The recorder isn't connected to SteamVR. Start SteamVR and connect the headset first.")
     classes = [d["class"] for d in status["devices"]]
     print("Devices:\n" + describe_devices(status))
-    if "HMD" not in classes:
-        sys.exit("No headset in SteamVR yet. Connect ALVR first.")
+    if not any(d["class"] == "HMD" and d.get("tracking", True) for d in status["devices"]):
+        sys.exit("The headset isn't tracking yet. Connect it through ALVR and put it on first.")
     if "GenericTracker" not in classes:
         print("No trackers are visible; the alignment checks need them, so only headset checks will run.", file=sys.stderr)
 
