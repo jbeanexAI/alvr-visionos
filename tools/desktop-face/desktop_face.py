@@ -12,8 +12,9 @@ the two don't fight over the module.
   python desktop_face.py [--headset IP] [--show]
 
 The neutral face is calibrated from the first ~2 s of tracking and saved to calibration.json; hold a relaxed face
-when the tracker starts. Console keys: c = recalibrate, q = quit. GET /state.json and POST /recalibrate on the
-status port (9962) do the same remotely.
+when the tracker starts. After that, each shape's rest and peak are learned while tracking and saved to
+autorange.json, so expressions reach full strength without hand-set gains. Console keys: c = recalibrate, q = quit.
+GET /state.json and POST /recalibrate on the status port (9962) do the same remotely.
 """
 
 from __future__ import annotations
@@ -72,6 +73,23 @@ DEFAULT_TUNING = {
     # Gaze angle at a blendshape value of 1.0.
     "gaze_max_deg": {"horizontal": 30.0, "vertical": 25.0},
     "calibration_seconds": 2.0,
+    # Learned per-person ranges (AutoRange). "gain" above only applies to shapes without a learned range yet.
+    "auto": {
+        "enabled": True,
+        "sample_hz": 10.0,
+        "rest_seconds": 120.0,
+        "rest_percentile": 45.0,
+        "peak_seconds": 600.0,
+        # The peak is the sample at this top fraction, so single-frame glitches don't set it.
+        "peak_top_fraction": 0.002,
+        # A saved peak relaxes toward newer, lower ones with this time constant.
+        "peak_decay_seconds": 1800.0,
+        # Shapes that never move more than this above rest keep the fixed gains, so noise isn't stretched.
+        "min_range": 0.12,
+        "save_seconds": 30.0,
+    },
+    # target <- weight * source, applied after scaling: MediaPipe reads a Persona's frown mostly as a chin raise.
+    "blend": {"mouthFrownLeft": {"mouthShrugLower": 0.8}, "mouthFrownRight": {"mouthShrugLower": 0.8}},
 }
 
 
@@ -228,18 +246,88 @@ class Calibration:
         self.collect_until = time.time() + self.seconds
         print(f"Calibrating: hold a relaxed, neutral face for {self.seconds:.0f} s", flush=True)
 
-    def add(self, raw: dict[str, float]):
+    def add(self, raw: dict[str, float]) -> bool:
+        """Collects one frame; returns True when this frame finished the calibration."""
         for name, value in raw.items():
             self.samples.setdefault(name, []).append(value)
-        if time.time() >= self.collect_until:
-            self.neutral = {name: statistics.median(values) for name, values in self.samples.items()}
-            self.collect_until = None
-            self.path.write_text(json.dumps({"neutral": self.neutral, "saved": time.time()}, indent=1))
-            print("Calibration saved", flush=True)
+        if time.time() < self.collect_until:
+            return False
+        self.neutral = {name: statistics.median(values) for name, values in self.samples.items()}
+        self.collect_until = None
+        self.path.write_text(json.dumps({"neutral": self.neutral, "saved": time.time()}, indent=1))
+        print("Calibration saved", flush=True)
+        return True
 
     def apply(self, name: str, value: float, gain: float) -> float:
         base = min(self.neutral.get(name, 0.0), 0.95)
         return min(max((value - base) / (1.0 - base) * gain, 0.0), 1.0)
+
+
+class AutoRange:
+    """Learns each shape's resting value and reachable peak while tracking, so every shape spans 0..1 without hand-set
+    gains. The face is mostly at rest, so a low percentile of recent frames is the rest (gaze uses the median, as its
+    center); the peak is a near-maximum that is saved between sessions and only relaxes slowly, so expressions made
+    rarely stay calibrated."""
+
+    def __init__(self, names: list[str], config: dict, saved: dict):
+        self.names, self.config = names, config
+        self.period = 1.0 / config["sample_hz"]
+        self.capacity = int(config["peak_seconds"] * config["sample_hz"])
+        self.rest_count = int(config["rest_seconds"] * config["sample_hz"])
+        self.history = np.zeros((self.capacity, len(names)), np.float32)
+        self.filled = self.next_row = 0
+        self.last_sample = self.last_update = 0.0
+        self.rest: dict[str, float] = dict(saved.get("rest", {}))
+        self.peak: dict[str, float] = dict(saved.get("peak", {}))
+
+    def add(self, raw: dict[str, float], now: float):
+        if now - self.last_sample < self.period:
+            return
+        self.last_sample = now
+        self.history[self.next_row] = [raw.get(name, 0.0) for name in self.names]
+        self.next_row = (self.next_row + 1) % self.capacity
+        self.filled = min(self.filled + 1, self.capacity)
+        if now - self.last_update >= 1.0:
+            self.update(now - self.last_update if self.last_update else 0.0)
+            self.last_update = now
+
+    def recent(self, count: int) -> np.ndarray:
+        count = min(count, self.filled)
+        return self.history[(self.next_row - count + np.arange(count)) % self.capacity]
+
+    def update(self, elapsed: float):
+        if self.filled < 100:
+            return
+        recent = self.recent(self.rest_count)
+        rests = np.percentile(recent, self.config["rest_percentile"], axis=0)
+        centers = np.median(recent, axis=0)
+        window = self.recent(self.capacity)
+        k = max(3, int(len(window) * self.config["peak_top_fraction"]))
+        peaks = np.partition(window, len(window) - k, axis=0)[len(window) - k]
+        relax = 1.0 - math.exp(-elapsed / self.config["peak_decay_seconds"])
+        for i, name in enumerate(self.names):
+            self.rest[name] = float(centers[i] if shape_group(name) == "gaze" else rests[i])
+            old, new = self.peak.get(name), float(peaks[i])
+            self.peak[name] = new if old is None or new >= old else old + (new - old) * relax
+
+    def apply(self, name: str, value: float, gain: float, fallback: float) -> float:
+        rest = self.rest.get(name)
+        if rest is None:
+            return fallback
+        span = self.peak.get(name, 0.0) - rest
+        if shape_group(name) == "gaze" or span < self.config["min_range"]:
+            base = min(rest, 0.95)
+            return min(max((value - base) / (1.0 - base) * gain, 0.0), 1.0)
+        return min(max((value - rest) / span, 0.0), 1.0)
+
+    def reset_rest(self, neutral: dict[str, float]):
+        """After a manual recalibration, start from the new neutral and drop the frames that would pull it back."""
+        self.rest.update(neutral)
+        self.filled = self.next_row = 0
+
+    def snapshot(self) -> dict:
+        # Copies: the status server serializes this on its own thread while update() may still be adding keys.
+        return {"rest": dict(self.rest), "peak": dict(self.peak)}
 
 
 def gaze_quaternion(yaw_right: float, pitch_up: float) -> list[float]:
@@ -268,6 +356,12 @@ class Tracker:
         self.unmirror = not args.keep_mirrored
         self.tuning = tuning
         self.calibration = Calibration(Path(args.calibration), tuning["calibration_seconds"])
+        self.auto_path = Path(args.autorange)
+        self.auto = None
+        if tuning["auto"]["enabled"]:
+            saved = json.loads(self.auto_path.read_text()) if self.auto_path.exists() else {}
+            self.auto = AutoRange(PICO_ORDER, tuning["auto"], saved)
+        self.last_auto_save = time.time()
         self.filters = {name: OneEuro(**tuning["smoothing"][shape_group(name)]) for name in PICO_ORDER}
         self.output = {name: 0.0 for name in PICO_ORDER}
         self.raw: dict[str, float] = {}
@@ -307,13 +401,27 @@ class Tracker:
         if not self.calibration.neutral and not self.calibration.collecting and now - self.face_since > 1.0:
             self.calibration.start()
         if self.calibration.collecting:
-            self.calibration.add(self.raw)
+            if self.calibration.add(self.raw) and self.auto:
+                self.auto.reset_rest(self.calibration.neutral)
+        elif self.auto:
+            self.auto.add(self.raw, now)
+            if now - self.last_auto_save >= self.tuning["auto"]["save_seconds"]:
+                self.auto_path.write_text(json.dumps({**self.auto.snapshot(), "saved": now}, indent=1))
+                self.last_auto_save = now
 
-        gains = self.tuning["gain"]
-        for name in PICO_ORDER:
-            value = self.calibration.apply(name, self.raw.get(name, 0.0), gains.get(name, 1.0))
-            self.output[name] = self.filters[name](value, now)
+        self.output_shapes(now)
         return True
+
+    def output_shapes(self, now: float):
+        gains, scaled = self.tuning["gain"], {}
+        for name in PICO_ORDER:
+            raw, gain = self.raw.get(name, 0.0), gains.get(name, 1.0)
+            value = self.calibration.apply(name, raw, gain)
+            scaled[name] = self.auto.apply(name, raw, gain, value) if self.auto else value
+        for target, sources in self.tuning["blend"].items():
+            scaled[target] = max([scaled[target]] + [w * scaled[s] for s, w in sources.items()])
+        for name in PICO_ORDER:
+            self.output[name] = self.filters[name](scaled[name], now)
 
     def gaze(self) -> tuple[list[float], list[float]]:
         o, limits = self.output, self.tuning["gaze_max_deg"]
@@ -425,6 +533,7 @@ def main():
     parser.add_argument("--keep-mirrored", action="store_true", help="don't un-mirror the headset's selfie-view frames")
     parser.add_argument("--model", default=str(HERE / "face_landmarker.task"))
     parser.add_argument("--calibration", default=str(HERE / "calibration.json"))
+    parser.add_argument("--autorange", default=str(HERE / "autorange.json"), help="learned rests and peaks")
     parser.add_argument("--tuning", default=str(HERE / "tuning.json"), help="optional overrides for DEFAULT_TUNING")
     parser.add_argument("--recalibrate", action="store_true", help="ignore the saved calibration")
     parser.add_argument("--status-port", type=int, default=9962, help="0 disables the status server")
@@ -472,6 +581,7 @@ def main():
                     "frame_index": last_index, "capture_time": capture_time, "processed_at": time.time(),
                     "face": had_face, "calibrating": tracker.calibration.collecting,
                     "raw": tracker.raw, "output": tracker.output, "neutral": tracker.calibration.neutral,
+                    "auto": tracker.auto.snapshot() if tracker.auto else None,
                     "gaze": dict(zip(("left", "right"), tracker.gaze())), "stream": reader.connected_to,
                 }
             if args.show and draw_preview(tracker, fps) == ord("q"):
