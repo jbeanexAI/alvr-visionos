@@ -26,6 +26,7 @@ typedef NS_ENUM(EnumBackingType, BufferIndex)
     BufferIndexPlaneUniforms = 3,
     BufferIndexEncodingUniforms = 4,
     BufferIndexVRR = 5,
+    BufferIndexFoveationCenters = 6,
 };
 
 typedef NS_ENUM(EnumBackingType, VertexAttribute)
@@ -73,7 +74,6 @@ typedef NS_ENUM(EnumBackingType, ALVRFunctionConstant)
     ALVRFunctionConstantFfrCommonShaderOptimizedResolution = 102,
     ALVRFunctionConstantFfrCommonShaderEyeSizeRatio = 103,
     ALVRFunctionConstantFfrCommonShaderCenterSize = 104,
-    ALVRFunctionConstantFfrCommonShaderCenterShift = 105,
     ALVRFunctionConstantFfrCommonShaderEdgeRatio = 106,
     ALVRFunctionConstantChromaKeyEnabled = 200,
     ALVRFunctionConstantChromaKeyColor = 201,

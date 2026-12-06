@@ -37,6 +37,39 @@ extension DefaultEmptyString {
     }
 }
 
+// The variant name of a serde enum: "Name" for unit variants, {"Name": ...} for variants with data.
+@propertyWrapper
+struct EnumVariantName : Codable {
+    var wrappedValue = ""
+}
+
+extension EnumVariantName {
+    private struct VariantKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+
+        init?(stringValue: String) {
+            self.stringValue = stringValue
+        }
+
+        init?(intValue: Int) {
+            return nil
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try wrappedValue.encode(to: encoder)
+    }
+
+    init(from decoder: Decoder) throws {
+        if let name = try? decoder.singleValueContainer().decode(String.self) {
+            wrappedValue = name
+        } else {
+            wrappedValue = try decoder.container(keyedBy: VariantKey.self).allKeys.first?.stringValue ?? ""
+        }
+    }
+}
+
 @propertyWrapper
 struct DefaultFalse : Codable {
     var wrappedValue = false
@@ -119,6 +152,11 @@ extension KeyedDecodingContainer {
     
     func decode(_ type: DefaultEmptyString.Type,
                 forKey key: Key) throws -> DefaultEmptyString {
+        try decodeIfPresent(type, forKey: key) ?? .init()
+    }
+    
+    func decode(_ type: EnumVariantName.Type,
+                forKey key: Key) throws -> EnumVariantName {
         try decodeIfPresent(type, forKey: key) ?? .init()
     }
     

@@ -1516,11 +1516,7 @@ class RealityKitClientSystemCorrectlyAssociated : System {
         
 
         if queuedFrame != nil && !queuedFrame!.viewParamsValid /*&& EventHandler.shared.lastSubmittedTimestamp != queuedFrame!.timestamp*/ {
-            let nalViewsPtr = UnsafeMutablePointer<AlvrViewParams>.allocate(capacity: 2)
-            defer { nalViewsPtr.deallocate() }
-            alvr_report_compositor_start(queuedFrame!.timestamp, nalViewsPtr)
-
-            queuedFrame = QueuedFrame(imageBuffer: queuedFrame!.imageBuffer, timestamp: queuedFrame!.timestamp, viewParamsValid: true, viewParams: [nalViewsPtr[0], nalViewsPtr[1]])
+            queuedFrame = EventHandler.shared.reportCompositorStart(queuedFrame!)
         }
 
         //print(queuedFrame, EventHandler.shared.alvrInitialized, streamingActiveForFrame)

@@ -631,8 +631,8 @@ class WorldTracker {
                 if let alvrSettings = Settings.getAlvrSettings() {
                     let emulationMode = alvrSettings.headset.controllers?.emulation_mode ?? ""
                     if emulationMode == "PSVR2Sense" && detectedPsvr {
-                            alvr_send_active_interaction_profile(WorldTracker.deviceIdLeftHand, WorldTracker.psvrInteractionProfile)
-                            alvr_send_active_interaction_profile(WorldTracker.deviceIdRightHand, WorldTracker.psvrInteractionProfile)
+                            alvr_send_active_interaction_profile(WorldTracker.deviceIdLeftHand, WorldTracker.psvrInteractionProfile, nil, 0)
+                            alvr_send_active_interaction_profile(WorldTracker.deviceIdRightHand, WorldTracker.psvrInteractionProfile, nil, 0)
                     }
                 }
                 for stylus in GCStylus.styli {
@@ -2619,7 +2619,7 @@ class WorldTracker {
             }
             
             // For multimodal, send both? idk
-            if otherSettings.headset.controllers?.multimodal_tracking ?? false {
+            if otherSettings.headset.multimodal_tracking?.enabled ?? false {
                 steamVRInput2p0Enabled = false
             }
             
@@ -3046,6 +3046,18 @@ class WorldTracker {
         
         eyeGazeLeftPtr?[0] = AlvrPose(qL, leftTransform.columns.3.asFloat3())
         eyeGazeRightPtr?[0] = AlvrPose(qR, rightTransform.columns.3.asFloat3())
+
+        // ALVR v21 takes gazes as head-local orientations whose -Z axis follows the gaze. The per-eye
+        // ones feed the streamer's face tracking output.
+        var eyeGazeLeftLocalPtr: UnsafeMutablePointer<AlvrQuat>? = nil
+        var eyeGazeRightLocalPtr: UnsafeMutablePointer<AlvrQuat>? = nil
+        if self.fbFaceTrackingValid || eyeTrackingActive {
+            let headOrientationInverse = simd_quaternion(transform).inverse
+            eyeGazeLeftLocalPtr = UnsafeMutablePointer<AlvrQuat>.allocate(capacity: 1)
+            eyeGazeRightLocalPtr = UnsafeMutablePointer<AlvrQuat>.allocate(capacity: 1)
+            eyeGazeLeftLocalPtr?[0] = AlvrQuat(headOrientationInverse * qL)
+            eyeGazeRightLocalPtr?[0] = AlvrQuat(headOrientationInverse * qR)
+        }
         
         // MARK: - Hand poses and various interop for Q3 heuristics
         var handPoses: (leftHand: HandAnchor?, rightHand: HandAnchor?) = (nil, nil)
@@ -3683,11 +3695,11 @@ class WorldTracker {
         }
 
         EventHandler.shared.outgoingWorker.enqueue {
-            // Old API, currently in master/v20
-            //alvr_send_tracking(reportedTargetTimestampNS, trackingMotions, UInt64(trackingMotions.count), [UnsafePointer(skeletonLeftPtr), UnsafePointer(skeletonRightPtr)], [UnsafePointer(eyeGazeLeftPtr), UnsafePointer(eyeGazeRightPtr)])
+            // Upstream API, combined gaze only
+            //alvr_send_tracking(reportedTargetTimestampNS, trackingMotions, UInt64(trackingMotions.count), [UnsafePointer(skeletonLeftPtr), UnsafePointer(skeletonRightPtr)], nil)
             
-            // New API, not upstreamed
-            alvr_send_tracking_and_face_data(reportedTargetTimestampNS, trackingMotions, UInt64(trackingMotions.count), [UnsafePointer(skeletonLeftPtr), UnsafePointer(skeletonRightPtr)], [UnsafePointer(eyeGazeLeftPtr), UnsafePointer(eyeGazeRightPtr)], UnsafePointer(fbFaceExpressions))
+            // Fork API (ALVR submodule), adds the per-eye gazes and face expressions
+            alvr_send_tracking_and_face_data(reportedTargetTimestampNS, trackingMotions, UInt64(trackingMotions.count), [UnsafePointer(skeletonLeftPtr), UnsafePointer(skeletonRightPtr)], nil, [UnsafePointer(eyeGazeLeftLocalPtr), UnsafePointer(eyeGazeRightLocalPtr)], UnsafePointer(fbFaceExpressions))
 
             if self.needsRecenterTrigger {
                 // TODO raycast to the nearest wall/TV
@@ -3698,6 +3710,8 @@ class WorldTracker {
             viewFovsPtr.deallocate()
             eyeGazeLeftPtr?.deallocate()
             eyeGazeRightPtr?.deallocate()
+            eyeGazeLeftLocalPtr?.deallocate()
+            eyeGazeRightLocalPtr?.deallocate()
             skeletonLeftPtr?.deallocate()
             skeletonRightPtr?.deallocate()
             fbFaceExpressions?.deallocate()

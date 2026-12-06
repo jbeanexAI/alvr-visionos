@@ -175,6 +175,11 @@ class EventHandler: ObservableObject {
     var needsEncoderReset = true
     var encodingGamma: Float = 1.0
     var enableHdr = false
+
+    // Metadata of the last frame the streamer sent some for, reused for frames that have none
+    private let frameMetadataLock = NSLock()
+    private var lastFrameViewParams: [AlvrViewParams]? = nil
+    private var lastFoveationCenterShifts = SIMD4<Float>()
     
     init() {}
     
@@ -190,8 +195,12 @@ class EventHandler: ObservableObject {
                 refreshRates = [120, 100, 96, 90]
             }
 
-            let capabilities = AlvrClientCapabilities(default_view_width: UInt32(renderWidth*2), default_view_height: UInt32(renderHeight*2), refresh_rates: refreshRates, refresh_rates_count: UInt64(refreshRates.count), foveated_encoding: true, encoder_high_profile: true, encoder_10_bits: true, encoder_av1: VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1), prefer_10bit: true, prefer_full_range: true, preferred_encoding_gamma: 1.5, prefer_hdr: false)
-            alvr_initialize(/*capabilities=*/capabilities)
+            refreshRates.withUnsafeBufferPointer { refreshRatesPtr in
+                // The streamer scales any larger resolution down to the max. Both eyes go side by side
+                // in one frame, so 4096 per eye is the 8192 px width limit of hardware HEVC/AV1 encoders.
+                let capabilities = AlvrClientCapabilities(default_view_width: UInt32(renderWidth*2), default_view_height: UInt32(renderHeight*2), max_view_width: 4096, max_view_height: 4096, refresh_rates: refreshRatesPtr.baseAddress, refresh_rates_count: UInt64(refreshRatesPtr.count), foveated_encoding: true, encoder_high_profile: true, encoder_10_bits: true, encoder_av1: VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1), prefer_10bit: true, preferred_encoding_gamma: 1.5, prefer_hdr: false)
+                alvr_initialize(/*capabilities=*/capabilities)
+            }
             alvr_initialize_logging()
             alvr_set_decoder_input_callback(nil, { data in return EventHandler.shared.handleNals(frameData: data) })
             alvr_resume()
@@ -497,7 +506,7 @@ class EventHandler: ObservableObject {
         
         let startedDecodeTime = CACurrentMediaTime()
         
-        if currentCodec == ALVR_CODEC_AV1.rawValue && !av1InstantiatedForReal {
+        if currentCodec == ALVR_CODEC_TYPE_AV1.rawValue && !av1InstantiatedForReal {
             print("Creating AV1 codec for real now.")
             let (attemptVtDecompressionSession, attemptVideoFormat) = VideoHandler.createVideoDecoder(initialNals: nal, codec: currentCodec)
             if attemptVtDecompressionSession != nil && attemptVideoFormat != nil {
@@ -550,10 +559,10 @@ class EventHandler: ObservableObject {
                     // the next frame is starting, so keep this around for now just in case.
                     if frameQueueLastImageBuffer != nil {
                         //frameQueue.append(QueuedFrame(imageBuffer: frameQueueLastImageBuffer!, timestamp: frameQueueLastTimestamp))
-                        frameQueue.append(QueuedFrame(imageBuffer: imageBuffer, timestamp: timestamp, viewParamsValid: false, viewParams: viewParamsDummy))
+                        frameQueue.append(QueuedFrame(imageBuffer: imageBuffer, timestamp: timestamp, viewParamsValid: false, viewParams: viewParamsDummy, foveationCenterShifts: SIMD4<Float>()))
                     }
                     else {
-                        frameQueue.append(QueuedFrame(imageBuffer: imageBuffer, timestamp: timestamp, viewParamsValid: false, viewParams: viewParamsDummy))
+                        frameQueue.append(QueuedFrame(imageBuffer: imageBuffer, timestamp: timestamp, viewParamsValid: false, viewParams: viewParamsDummy, foveationCenterShifts: SIMD4<Float>()))
                     }
                     // TODO: make this configurable
                     if frameQueue.count > 2 {
@@ -575,11 +584,10 @@ class EventHandler: ObservableObject {
                 //print("End VT callback")
             }
         } else {
-            let nalViewsPtrDiscarded = UnsafeMutablePointer<AlvrViewParams>.allocate(capacity: 2)
-            defer { nalViewsPtrDiscarded.deallocate() }
+            var discardedFrameMetadata = AlvrVideoFrameMetadata()
 
             alvr_report_frame_decoded(timestamp)
-            alvr_report_compositor_start(timestamp, nalViewsPtrDiscarded)
+            alvr_report_compositor_start(timestamp, &discardedFrameMetadata)
             alvr_report_submit(timestamp, 0)
             
             print("Force reset decoder")
@@ -598,6 +606,31 @@ class EventHandler: ObservableObject {
         }
         
         return retVal
+    }
+    
+    // Attaches what the streamer sent with this frame: the view params it was rendered with and the
+    // foveation centers it was encoded with. A frame without metadata keeps the previous frame's.
+    func reportCompositorStart(_ frame: QueuedFrame) -> QueuedFrame {
+        var metadata = AlvrVideoFrameMetadata()
+        let found = alvr_report_compositor_start(frame.timestamp, &metadata)
+
+        frameMetadataLock.lock()
+        defer { frameMetadataLock.unlock() }
+        if found {
+            lastFrameViewParams = [metadata.view_params.0, metadata.view_params.1]
+            if metadata.has_foveation_centers {
+                let shifts = metadata.foveation_center_shifts
+                lastFoveationCenterShifts = SIMD4<Float>(shifts.0.0, shifts.0.1, shifts.1.0, shifts.1.1)
+            }
+        }
+        return QueuedFrame(imageBuffer: frame.imageBuffer, timestamp: frame.timestamp, viewParamsValid: true, viewParams: lastFrameViewParams ?? frame.viewParams, foveationCenterShifts: lastFoveationCenterShifts)
+    }
+
+    private func resetFrameMetadata(foveationCenterShifts: SIMD4<Float>) {
+        frameMetadataLock.lock()
+        lastFrameViewParams = nil
+        lastFoveationCenterShifts = foveationCenterShifts
+        frameMetadataLock.unlock()
     }
     
     func getHostVersion() -> String {
@@ -808,6 +841,7 @@ class EventHandler: ObservableObject {
                 enableHdr = alvrEvent.STREAMING_STARTED.enable_hdr
                 if !streamingActive {
                     streamEvent = alvrEvent
+                    resetFrameMetadata(foveationCenterShifts: FFR.negotiatedCenterShifts(alvrEvent.STREAMING_STARTED))
                     streamingActive = true
                     resetEncoding()
                     framesSinceLastIDR = 0
@@ -990,4 +1024,6 @@ struct QueuedFrame {
     let timestamp: UInt64
     let viewParamsValid: Bool
     let viewParams: [AlvrViewParams]
+    // Foveation centers the frame was encoded with: left eye X/Y, then right eye X/Y.
+    let foveationCenterShifts: SIMD4<Float>
 }

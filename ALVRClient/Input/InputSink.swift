@@ -60,7 +60,7 @@ final class ALVRInputSink: InputSink {
     }
 
     func announceProfile(deviceId: UInt64, profilePathId: UInt64) {
-        alvr_send_active_interaction_profile(deviceId, profilePathId)
+        alvr_send_active_interaction_profile(deviceId, profilePathId, nil, 0)
     }
 }
 

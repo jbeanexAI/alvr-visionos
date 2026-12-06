@@ -298,25 +298,24 @@ class Renderer {
             currentDrawableRenderColorFormat = renderColorFormatSDR
         }
 
-        // Everything below builds the *video frame* pipelines, and both of its
-        // inputs only exist once a streamer has told us about the stream:
-        // `settings` comes from the session config, and `streamEvent` from
-        // STREAMING_STARTED. The renderer can legitimately be running before
-        // either arrives — the offline input debug space brings it up with no
-        // server at all — so this is a normal state, not a failure.
+        // Everything below builds the *video frame* pipelines, and their input
+        // (`streamEvent`, from STREAMING_STARTED, which carries the negotiated
+        // foveation) only exists once a streamer has told us about the stream.
+        // The renderer can legitimately be running before it arrives — the
+        // offline input debug space brings it up with no server at all — so
+        // this is a normal state, not a failure.
         //
         // Nothing is lost by deferring: there are no video frames to draw yet,
         // the pipeline states are implicitly-unwrapped optionals that stay nil
         // until used, and the first IPD report after streaming goes active
         // re-enters this function (see the `lastIpd == -1` branch in
         // renderFrame) and builds them for real.
-        guard let settings = Settings.getAlvrSettings(),
-              let streamEvent = EventHandler.shared.streamEvent else {
+        guard let streamEvent = EventHandler.shared.streamEvent else {
             print("rebuildRenderPipelines: no stream yet, deferring video pipelines")
             return
         }
 
-        let foveationVars = FFR.calculateFoveationVars(alvrEvent: streamEvent.STREAMING_STARTED, foveationSettings: settings.video.foveated_encoding)
+        let foveationVars = FFR.calculateFoveationVars(alvrEvent: streamEvent.STREAMING_STARTED)
         videoFramePipelineState_YpCbCrBiPlanar = try! buildRenderPipelineForVideoFrameWithDevice(
                             device: device,
                             mtlVertexDescriptor: mtlVertexDescriptor,
@@ -751,12 +750,8 @@ class Renderer {
         var drawables: [LayerRenderer.Drawable] = [_drawable]
 #endif
         
-        let nalViewsPtr = UnsafeMutablePointer<AlvrViewParams>.allocate(capacity: 2)
-        defer { nalViewsPtr.deallocate() }
-        
         if queuedFrame != nil && !queuedFrame!.viewParamsValid /*&& EventHandler.shared.lastSubmittedTimestamp != queuedFrame!.timestamp*/ {
-            alvr_report_compositor_start(queuedFrame!.timestamp, nalViewsPtr)
-            queuedFrame = QueuedFrame(imageBuffer: queuedFrame!.imageBuffer, timestamp: queuedFrame!.timestamp, viewParamsValid: true, viewParams: [nalViewsPtr[0], nalViewsPtr[1]])
+            queuedFrame = EventHandler.shared.reportCompositorStart(queuedFrame!)
         }
 
         if EventHandler.shared.alvrInitialized && streamingActiveForFrame {
@@ -1735,6 +1730,9 @@ class Renderer {
             }
             renderEncoder.setFragmentTexture(metalTexture, index: i)
         }
+
+        var foveationCenterShifts = queuedFrame.foveationCenterShifts
+        renderEncoder.setFragmentBytes(&foveationCenterShifts, length: MemoryLayout<SIMD4<Float>>.size, index: BufferIndex.foveationCenters.rawValue)
         
         // Snoop for pixel formats
         /*for idx in 620..<0xFFFF {

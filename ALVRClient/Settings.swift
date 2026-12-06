@@ -75,7 +75,6 @@ struct SettingsCodables {
     }
 
     struct VideoConfig: Codable {
-        @OptionSwitch var foveated_encoding: FoveationSettings?
         @OptionSwitch var passthrough: PassthroughMode?
     }
     
@@ -93,18 +92,22 @@ struct SettingsCodables {
     struct ControllersConfig: Codable {
         @DefaultTrue var tracked: Bool
         //@DefaultTrue var enable_skeleton: Bool
-        @DefaultFalse var multimodal_tracking: Bool
         @DefaultEmptyArray var left_controller_position_offset: [Float]
         @DefaultEmptyArray var left_controller_rotation_offset: [Float]
         @DefaultEmptyArray var left_hand_tracking_position_offset: [Float]
         @DefaultEmptyArray var left_hand_tracking_rotation_offset: [Float]
         @OptionSwitch var hand_skeleton: HandSkeletonConfig?
         @OptionSwitch var hand_tracking_interaction: HandTrackingInteraction?
-        @DefaultEmptyString var emulation_mode: String
+        @EnumVariantName var emulation_mode: String
+    }
+    
+    struct MultimodalTrackingConfig: Codable {
+        @DefaultTrue var enabled: Bool
     }
     
     struct HeadsetConfig: Codable {
         @OptionSwitch var controllers: ControllersConfig?
+        @OptionSwitch var multimodal_tracking: MultimodalTrackingConfig?
     }
 
     struct Settings: Codable {

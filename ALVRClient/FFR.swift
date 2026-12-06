@@ -1,29 +1,11 @@
 //
 //  FFR.swift
 //
-// Foveation vars as read from the Streamer's JSON config.
+// Foveation vars as negotiated with the Streamer.
 //
 
 import Foundation
 import Metal
-
-struct FoveationSettings: Codable {
-    var centerSizeX: Float = 0
-    var centerSizeY: Float = 0
-    var centerShiftX: Float = 0
-    var centerShiftY: Float = 0
-    var edgeRatioX: Float = 0
-    var edgeRatioY: Float = 0
-
-    enum CodingKeys: String, CodingKey {
-        case centerSizeX = "center_size_x"
-        case centerSizeY = "center_size_y"
-        case centerShiftX = "center_shift_x"
-        case centerShiftY = "center_shift_y"
-        case edgeRatioX = "edge_ratio_x"
-        case edgeRatioY = "edge_ratio_y"
-    }
-}
 
 struct FoveationVars {
     let enabled: Bool
@@ -38,8 +20,6 @@ struct FoveationVars {
 
     let centerSizeX: Float
     let centerSizeY: Float
-    let centerShiftX: Float
-    let centerShiftY: Float
     let edgeRatioX: Float
     let edgeRatioY: Float
 }
@@ -47,8 +27,9 @@ struct FoveationVars {
 struct FFR {
     private init() {}
     
-    public static func calculateFoveationVars(alvrEvent: StreamingStarted_Body, foveationSettings: FoveationSettings?) -> FoveationVars {
-        guard let settings = foveationSettings else {
+    // The Streamer aligns these to its encoder (ALVR v21), so they must be used as they are.
+    public static func calculateFoveationVars(alvrEvent: StreamingStarted_Body) -> FoveationVars {
+        guard alvrEvent.enable_foveated_encoding else {
             return FoveationVars(
                 enabled: false,
                 targetEyeWidth: 0,
@@ -59,64 +40,31 @@ struct FFR {
                 eyeHeightRatio: 0,
                 centerSizeX: 0,
                 centerSizeY: 0,
-                centerShiftX: 0,
-                centerShiftY: 0,
                 edgeRatioX: 0,
                 edgeRatioY: 0
             )
         }
 
-        let targetEyeWidth = Float(alvrEvent.view_width)
-        let targetEyeHeight = Float(alvrEvent.view_height)
-        
-        let centerSizeX = settings.centerSizeX
-        let centerSizeY = settings.centerSizeY
-        let centerShiftX = settings.centerShiftX
-        let centerShiftY = settings.centerShiftY
-        let edgeRatioX = settings.edgeRatioX
-        let edgeRatioY = settings.edgeRatioY
-
-        let edgeSizeX = targetEyeWidth - centerSizeX * targetEyeWidth
-        let edgeSizeY = targetEyeHeight - centerSizeY * targetEyeHeight
-
-        let centerSizeXAligned = 1 - ceil(edgeSizeX / (edgeRatioX * 2)) * (edgeRatioX * 2) / targetEyeWidth
-        let centerSizeYAligned = 1 - ceil(edgeSizeY / (edgeRatioY * 2)) * (edgeRatioY * 2) / targetEyeHeight
-
-        let edgeSizeXAligned = targetEyeWidth - centerSizeXAligned * targetEyeWidth
-        let edgeSizeYAligned = targetEyeHeight - centerSizeYAligned * targetEyeHeight
-
-        let centerShiftXAligned = ceil(centerShiftX * edgeSizeXAligned / (edgeRatioX * 2)) * (edgeRatioX * 2) / edgeSizeXAligned
-        let centerShiftYAligned = ceil(centerShiftY * edgeSizeYAligned / (edgeRatioY * 2)) * (edgeRatioY * 2) / edgeSizeYAligned
-
-        let foveationScaleX = (centerSizeXAligned + (1 - centerSizeXAligned) / edgeRatioX)
-        let foveationScaleY = (centerSizeYAligned + (1 - centerSizeYAligned) / edgeRatioY)
-
-        let optimizedEyeWidth = foveationScaleX * targetEyeWidth
-        let optimizedEyeHeight = foveationScaleY * targetEyeHeight
-
-        // round the frame dimensions to a number of pixel multiple of 32 for the encoder
-        let optimizedEyeWidthAligned = UInt32(ceil(optimizedEyeWidth / 32) * 32)
-        let optimizedEyeHeightAligned = UInt32(ceil(optimizedEyeHeight / 32) * 32)
-        
-        let eyeWidthRatioAligned = optimizedEyeWidth / Float(optimizedEyeWidthAligned)
-        let eyeHeightRatioAligned = optimizedEyeHeight / Float(optimizedEyeHeightAligned)
-        
+        let params = alvrEvent.foveated_encoding
         return FoveationVars(
             enabled: true,
             targetEyeWidth: alvrEvent.view_width,
             targetEyeHeight: alvrEvent.view_height,
-            optimizedEyeWidth: optimizedEyeWidthAligned,
-            optimizedEyeHeight: optimizedEyeHeightAligned,
-            eyeWidthRatio: eyeWidthRatioAligned,
-            eyeHeightRatio: eyeHeightRatioAligned,
-            centerSizeX: centerSizeXAligned,
-            centerSizeY: centerSizeYAligned,
-            centerShiftX: centerShiftXAligned,
-            centerShiftY: centerShiftYAligned,
-            edgeRatioX: edgeRatioX,
-            edgeRatioY: edgeRatioY
+            optimizedEyeWidth: params.encoded_view_resolution.0,
+            optimizedEyeHeight: params.encoded_view_resolution.1,
+            eyeWidthRatio: params.view_ratio.0,
+            eyeHeightRatio: params.view_ratio.1,
+            centerSizeX: params.center_size.0,
+            centerSizeY: params.center_size.1,
+            edgeRatioX: params.edge_ratio.0,
+            edgeRatioY: params.edge_ratio.1
         )
-        
+    }
+
+    // Left eye X/Y, then right eye X/Y. Used until the Streamer sends centers with the frames.
+    public static func negotiatedCenterShifts(_ alvrEvent: StreamingStarted_Body) -> SIMD4<Float> {
+        let shifts = alvrEvent.foveated_encoding.center_shifts
+        return SIMD4<Float>(shifts.0.0, shifts.0.1, shifts.1.0, shifts.1.1)
     }
     
     public static func makeFunctionConstants(_ vars: FoveationVars) -> MTLFunctionConstantValues {
@@ -129,9 +77,6 @@ struct FFR {
         
         float2Value = [vars.centerSizeX, vars.centerSizeY]
         constants.setConstantValue(&float2Value, type: .float2, index: ALVRFunctionConstant.ffrCommonShaderCenterSize.rawValue)
-        
-        float2Value = [vars.centerShiftX, vars.centerShiftY]
-        constants.setConstantValue(&float2Value, type: .float2, index: ALVRFunctionConstant.ffrCommonShaderCenterShift.rawValue)
         
         float2Value = [vars.edgeRatioX, vars.edgeRatioY]
         constants.setConstantValue(&float2Value, type: .float2, index: ALVRFunctionConstant.ffrCommonShaderEdgeRatio.rawValue)
