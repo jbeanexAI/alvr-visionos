@@ -27,12 +27,14 @@ import http.client
 import json
 import math
 import os
+import re
 import socket
 import statistics
 import struct
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -86,6 +88,10 @@ DEFAULT_TUNING = {
     },
     # Gaze angle at a blendshape value of 1.0.
     "gaze_max_deg": {"horizontal": 30.0, "vertical": 25.0},
+    # Per-avatar gaze gains for avatars whose eyes move too little, in avatar_gaze.json next to this script
+    # ({"avtr_...": {"horizontal": 1.5, "up": 2.5, "down": 1.3}}, set with POST /avatar-gaze). Other avatars get the
+    # angles above unchanged. Gained angles are capped at max_deg.
+    "avatar_gaze": {"enabled": True, "max_deg": 60.0},
     "calibration_seconds": 2.0,
     # Learned per-person ranges (AutoRange). "gain" above only applies to shapes without a learned range yet.
     "auto": {
@@ -426,6 +432,59 @@ def eye_closures(landmarks, width: int, height: int) -> dict[str, float]:
     return closures
 
 
+class AvatarGaze:
+    """The local player's current VRChat avatar, followed from VRChat's newest log (VRChat writes "Saving Avatar Data"
+    and "Loading Avatar Data:avtr_..." only for the local player's avatar), and the gaze gains saved for it."""
+
+    PATTERN = re.compile(rb"(?:Saving|Loading) Avatar Data:(avtr_[0-9a-f-]{36})")
+    NEUTRAL = {"horizontal": 1.0, "up": 1.0, "down": 1.0}
+
+    def __init__(self, log_dir: Path, profiles_path: Path):
+        self.log_dir, self.profiles_path = log_dir, profiles_path
+        self.profiles: dict[str, dict[str, float]] = (
+            json.loads(profiles_path.read_text()) if profiles_path.exists() else {})
+        self.avatar: str | None = None
+        self.path: Path | None = None
+        self.offset = 0
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def gains(self) -> dict[str, float]:
+        return {**self.NEUTRAL, **self.profiles.get(self.avatar or "", {})}
+
+    def set_gains(self, avatar: str, gains: dict[str, float]):
+        self.profiles[avatar] = {**self.NEUTRAL, **self.profiles.get(avatar, {}), **gains}
+        self.profiles_path.write_text(json.dumps(self.profiles, indent=1))
+
+    def _run(self):
+        while True:
+            try:
+                self._poll()
+            except OSError:
+                pass
+            time.sleep(2.0)
+
+    def _poll(self):
+        logs = sorted(self.log_dir.glob("output_log_*.txt"), key=lambda p: p.stat().st_mtime)
+        if not logs:
+            return
+        newest = logs[-1]
+        size = newest.stat().st_size
+        if newest != self.path or size < self.offset:
+            # A new log (VRChat restarted): the avatar it loads is written near the start.
+            self.path, self.offset = newest, 0
+        if size == self.offset:
+            return
+        with open(newest, "rb") as f:
+            f.seek(self.offset)
+            data = f.read(size - self.offset)
+        # Only up to the last full line, so an ID being written isn't cut in half.
+        complete = data[:data.rfind(b"\n") + 1]
+        self.offset += len(complete)
+        found = self.PATTERN.findall(complete)
+        if found:
+            self.avatar = found[-1].decode()
+
+
 def gaze_quaternion(yaw_right: float, pitch_up: float) -> list[float]:
     """Head-relative eye rotation (x, y, z, w) in OpenXR axes; VRCFT-ALVR turns it back into (yaw, pitch)."""
     sy, cy = math.sin(-yaw_right / 2), math.cos(-yaw_right / 2)
@@ -459,6 +518,7 @@ class Tracker:
             saved = json.loads(self.auto_path.read_text()) if self.auto_path.exists() else {}
             self.auto = AutoRange(PICO_ORDER + EYE_CLOSURES, tuning["auto"], saved, self.calibration.neutral)
         self.last_auto_save = time.time()
+        self.avatar_gaze: AvatarGaze | None = None
         self.filters = {name: OneEuro(**tuning["smoothing"][shape_group(name)]) for name in PICO_ORDER}
         self.output = {name: 0.0 for name in PICO_ORDER}
         self.raw: dict[str, float] = {}
@@ -608,10 +668,18 @@ class Tracker:
     def gaze(self) -> tuple[list[float], list[float]]:
         o, limits = self.output, self.tuning["gaze_max_deg"]
         horizontal, vertical = math.radians(limits["horizontal"]), math.radians(limits["vertical"])
-        left = gaze_quaternion((o["eyeLookInLeft"] - o["eyeLookOutLeft"]) * horizontal,
-                               (o["eyeLookUpLeft"] - o["eyeLookDownLeft"]) * vertical)
-        right = gaze_quaternion((o["eyeLookOutRight"] - o["eyeLookInRight"]) * horizontal,
-                                (o["eyeLookUpRight"] - o["eyeLookDownRight"]) * vertical)
+        gains = self.avatar_gaze.gains() if self.avatar_gaze else AvatarGaze.NEUTRAL
+        cap = math.radians(self.tuning["avatar_gaze"]["max_deg"])
+
+        def gained(yaw: float, pitch: float) -> list[float]:
+            yaw *= gains["horizontal"]
+            pitch *= gains["up"] if pitch > 0 else gains["down"]
+            return gaze_quaternion(min(max(yaw, -cap), cap), min(max(pitch, -cap), cap))
+
+        left = gained((o["eyeLookInLeft"] - o["eyeLookOutLeft"]) * horizontal,
+                      (o["eyeLookUpLeft"] - o["eyeLookDownLeft"]) * vertical)
+        right = gained((o["eyeLookOutRight"] - o["eyeLookInRight"]) * horizontal,
+                       (o["eyeLookUpRight"] - o["eyeLookDownRight"]) * vertical)
         return left, right
 
     def packet(self) -> bytes:
@@ -627,6 +695,7 @@ class Status:
         self.lock = threading.Lock()
         self.state: dict = {}
         self.recalibrate_requested = False
+        self.avatar_gaze: AvatarGaze | None = None
 
 
 def serve_status(status: Status, port: int):
@@ -648,9 +717,24 @@ def serve_status(status: Status, port: int):
                 self._send(404, b"not found\n", "text/plain")
 
         def do_POST(self):
-            if self.path.split("?")[0] == "/recalibrate":
+            route, _, query = self.path.partition("?")
+            if route == "/recalibrate":
                 status.recalibrate_requested = True
                 self._send(200, b"recalibration requested\n", "text/plain")
+            elif route == "/avatar-gaze" and status.avatar_gaze:
+                # ?horizontal=1.5&up=2.5&down=1.3[&avatar=avtr_...]; the current avatar by default.
+                params = urllib.parse.parse_qs(query)
+                avatar = params.get("avatar", [status.avatar_gaze.avatar])[0]
+                try:
+                    gains = {k: min(max(float(params[k][0]), 0.2), 4.0) for k in AvatarGaze.NEUTRAL if k in params}
+                except ValueError:
+                    gains = None
+                if not avatar or gains is None:
+                    self._send(400, b"no current avatar yet, or a gain isn't a number\n", "text/plain")
+                    return
+                status.avatar_gaze.set_gains(avatar, gains)
+                body = json.dumps({"avatar": avatar, "gains": status.avatar_gaze.profiles[avatar]}).encode()
+                self._send(200, body, "application/json")
             else:
                 self._send(404, b"not found\n", "text/plain")
 
@@ -729,6 +813,9 @@ def main():
     vrcft = (host, int(port))
     sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     status = Status()
+    vrchat_logs = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "AppData" / "LocalLow" / "VRChat" / "VRChat"
+    if tracker.tuning["avatar_gaze"]["enabled"] and vrchat_logs.is_dir():
+        tracker.avatar_gaze = status.avatar_gaze = AvatarGaze(vrchat_logs, HERE / "avatar_gaze.json")
     if args.status_port:
         serve_status(status, args.status_port)
     reader = FrameReader(args.headset, args.fps, args.maxw, args.quality)
@@ -768,6 +855,8 @@ def main():
                     "raw": tracker.raw, "output": tracker.output, "neutral": tracker.calibration.neutral,
                     "auto": tracker.auto.snapshot() if tracker.auto else None,
                     "gaze": dict(zip(("left", "right"), tracker.gaze())), "stream": reader.connected_to,
+                    "avatar": ({"id": tracker.avatar_gaze.avatar, "gains": tracker.avatar_gaze.gains()}
+                               if tracker.avatar_gaze else None),
                 }
             if args.show and draw_preview(tracker, fps) == ord("q"):
                 break
