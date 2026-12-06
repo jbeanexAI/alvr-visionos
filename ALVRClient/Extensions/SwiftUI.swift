@@ -17,6 +17,15 @@ extension Scene {
     return self
 #endif
   }
+
+  // Keeps a window from being restored or launched on its own, for windows that only make sense next to the stream.
+  func streamCompanionWindowForVisionOS26() -> some Scene {
+    if #available(visionOS 26.0, *) {
+      return self.restorationBehavior(.disabled).defaultLaunchBehavior(.suppressed)
+    } else {
+      return self
+    }
+  }
 }
 
 extension View {
