@@ -251,6 +251,25 @@ class WorldTracker {
     //var accessoryTracking: AccessoryTrackingProvider?
     var accessoryTracking: (any DataProvider)?
 #endif
+
+    // initializeAr() is requested from app start, headset entry, accessory authorization and controller list changes,
+    // often several at once. Overlapping runs could leave the accessory update loop on a provider that wasn't the one
+    // running, so PSVR2 controllers were ignored until they reconnected. Runs are serialized, and a request made while
+    // a run is still waiting to start joins it, since that run hasn't read any state yet.
+    private let arInitLock = NSLock()
+    private var arInitTail: Task<Void, Never>?
+    private var arInitWaiting: (generation: Int, task: Task<Void, Never>)?
+    private var arInitGeneration = 0
+    // Accessory(device:) can fail for a controller that is still coming up; those runs are retried a few times.
+    private var accessoryRetryCount = 0
+    private static let accessoryRetryLimit = 5
+    // If controllers are connected but no accessory update arrives after a run, the run is repeated (a few times per
+    // controller list). Only "never started" counts: every run resets the playspace, so it must not fire mid-session.
+    private var accessoryTrackingRunning = false
+    private var accessoryRunStartTime: CFTimeInterval = 0
+    private var accessoryUpdatesSinceRun = 0
+    private var accessoryRecoveryCount = 0
+    private static let accessoryRecoveryLimit = 3
     
     // Playspace and boundaries state
     var planeAnchors: [UUID: PlaneAnchor] = [:]
@@ -528,7 +547,31 @@ class WorldTracker {
         objc_sync_exit(controllerLock)
     }
     
-    func initializeAr() async  {
+    func initializeAr() async {
+        let run: Task<Void, Never> = arInitLock.withLock {
+            if let waiting = arInitWaiting {
+                return waiting.task
+            }
+            arInitGeneration += 1
+            let generation = arInitGeneration
+            let previous = arInitTail
+            let task = Task {
+                await previous?.value
+                self.arInitLock.withLock {
+                    if self.arInitWaiting?.generation == generation {
+                        self.arInitWaiting = nil
+                    }
+                }
+                await self.initializeArNow()
+            }
+            arInitWaiting = (generation, task)
+            arInitTail = task
+            return task
+        }
+        await run.value
+    }
+
+    private func initializeArNow() async {
         print("initializeAr")
         resetPlayspace()
         
@@ -562,6 +605,7 @@ class WorldTracker {
         authStatus = await arSession.requestAuthorization(for: [.handTracking, .worldSensing])
 #endif
 
+        var failedAccessories = 0
         // TODO: disconnects?
         if #available(visionOS 26.0, *) {
 #if XCODE_BETA_26
@@ -581,6 +625,7 @@ class WorldTracker {
                         accessories.append(accessory)
                     } catch {
                         print("Error during accessory initialization: \(error)")
+                        failedAccessories += 1
                     }
                 }
                 if let alvrSettings = Settings.getAlvrSettings() {
@@ -611,6 +656,7 @@ class WorldTracker {
         // TODO: check for authorization changes
         
         var trackingList: [any DataProvider] = [worldTracking]
+        var runAccessoryProvider: (any DataProvider)? = nil
         if authStatus[.handTracking] == .allowed {
             trackingList.append(handTracking)
         }
@@ -628,6 +674,7 @@ class WorldTracker {
             }
             if authStatus[.accessoryTracking] == .allowed && accessoryTracking != nil {
                 trackingList.append(accessoryTracking!)
+                runAccessoryProvider = accessoryTracking
             }
         }
 #endif
@@ -653,8 +700,27 @@ class WorldTracker {
         Task {
             await processHandTrackingUpdates()
         }
-        Task {
-            await processAccessoryTrackingUpdates()
+
+        objc_sync_enter(controllerLock)
+        accessoryTrackingRunning = runAccessoryProvider != nil
+        accessoryRunStartTime = CACurrentMediaTime()
+        accessoryUpdatesSinceRun = 0
+        objc_sync_exit(controllerLock)
+        if let runAccessoryProvider {
+            Task {
+                await processAccessoryTrackingUpdates(runAccessoryProvider)
+            }
+        }
+
+        if failedAccessories > 0 && accessoryRetryCount < WorldTracker.accessoryRetryLimit {
+            accessoryRetryCount += 1
+            print("Retrying accessory setup: \(failedAccessories) failed (attempt \(accessoryRetryCount))")
+            Task {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                await self.initializeAr()
+            }
+        } else if failedAccessories == 0 {
+            accessoryRetryCount = 0
         }
     }
     
@@ -814,16 +880,16 @@ class WorldTracker {
         }
     }
     
-    func processAccessoryTrackingUpdates() async {
-        while self.accessoryTracking == nil {
-            try? await Task.sleep(nanoseconds: 1_000_000)
-        }
+    func processAccessoryTrackingUpdates(_ provider: any DataProvider) async {
 #if XCODE_BETA_26
         if #available(visionOS 26.0, *) {
-            if let accessories = self.accessoryTracking as! AccessoryTrackingProvider? {
+            if let accessories = provider as? AccessoryTrackingProvider {
                 for await update in accessories.anchorUpdates {
                     switch update.event {
                     case .added, .updated:
+                        objc_sync_enter(controllerLock)
+                        accessoryUpdatesSinceRun += 1
+                        objc_sync_exit(controllerLock)
                         if update.anchor.accessory.inherentChirality == .left {
                             objc_sync_enter(controllerLock)
                             leftControllerAnchor = update.anchor
@@ -2009,9 +2075,28 @@ class WorldTracker {
     
         if GCController.spatialControllers() != self.trackedAccessories {
             self.trackedAccessories = GCController.spatialControllers()
+            accessoryRecoveryCount = 0
             Task {
                 //self.arSession.stop()
                 await self.initializeAr()
+            }
+        } else if !self.trackedAccessories.isEmpty {
+            objc_sync_enter(controllerLock)
+            let now = CACurrentMediaTime()
+            let receiving = accessoryUpdatesSinceRun > 0
+            let stalled = accessoryTrackingRunning && !receiving && now - accessoryRunStartTime > 5.0
+            if stalled {
+                accessoryRunStartTime = now
+            }
+            objc_sync_exit(controllerLock)
+            if receiving {
+                accessoryRecoveryCount = 0
+            } else if stalled && accessoryRecoveryCount < WorldTracker.accessoryRecoveryLimit {
+                accessoryRecoveryCount += 1
+                print("Connected controllers sent no tracking since the last ARKit run; running it again (\(accessoryRecoveryCount))")
+                Task {
+                    await self.initializeAr()
+                }
             }
         }
         
