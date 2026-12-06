@@ -298,6 +298,13 @@ struct Entry: View {
                                 .font(.system(size: 10))
                         }
                         .toggleStyle(.switch)
+
+                        Toggle(isOn: $gStore.settings.faceCameraWindow) {
+                            Text("Face Camera Window for the Metal Renderer (Experimental)")
+                            Text("*Runs Persona face tracking without the RealityKit renderer, from a small window that opens with the stream. Tracking works best while you face the window.")
+                                .font(.system(size: 10))
+                        }
+                        .toggleStyle(.switch)
                         
                         Toggle(isOn: $gStore.settings.enableProgressive) {
                             Text("Enable progressive mode (use Digital Crown)")
