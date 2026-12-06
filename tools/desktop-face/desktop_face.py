@@ -80,8 +80,9 @@ DEFAULT_TUNING = {
         "rest_seconds": 120.0,
         "rest_percentile": 45.0,
         # The learned rest never rises more than this above the calibrated neutral, so a held expression (eyes shut
-        # while sleeping, a long smile) doesn't become the new rest and fade out.
-        "max_rest_rise": 0.15,
+        # while sleeping, a long smile) doesn't become the new rest and fade out. Resting eyelids alone drift ~0.2
+        # (fatigue, looking down), and shut eyes read ~0.8.
+        "max_rest_rise": 0.3,
         "peak_seconds": 600.0,
         # The peak is the sample at this top fraction, so single-frame glitches don't set it.
         "peak_top_fraction": 0.002,
