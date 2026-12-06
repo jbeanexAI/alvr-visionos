@@ -14,7 +14,8 @@ the two don't fight over the module.
 The neutral face is calibrated from the first ~2 s of tracking and saved to calibration.json; hold a relaxed face
 when the tracker starts. After that, each shape's rest and peak are learned while tracking and saved to
 autorange.json, so expressions reach full strength without hand-set gains. Frames where the face is upside down or
-turned far from the camera hold the last expression instead (tuning["hold"]). Console keys: c = recalibrate, q = quit.
+turned far from the camera hold the last expression instead (tuning["hold"]), and which eye is closing comes from the
+eyelid gaps (tuning["wink"]). Console keys: c = recalibrate, q = quit.
 GET /state.json and POST /recalibrate on the status port (9962) do the same remotely.
 """
 
@@ -60,6 +61,13 @@ PICO_ORDER = [
     "mouthRight", "mouthDimpleLeft", "mouthLowerDownLeft", "tongueOut",
 ]
 PICO_VISEME_COUNT = 20
+# Each eye's outer corner, inner corner, and upper/lower lid landmark pairs in MediaPipe's face mesh.
+EYELIDS = {
+    "Left": (263, 362, ((387, 373), (386, 374), (385, 380))),
+    "Right": (33, 133, ((160, 144), (159, 145), (158, 153))),
+}
+# Learned like the blendshapes but not sent: 1 - (lid gap / eye width) / 0.3, about 0 open and 1 shut.
+EYE_CLOSURES = ["eyeClosureLeft", "eyeClosureRight"]
 
 DEFAULT_TUNING = {
     # Output = clamp((raw - neutral) / (1 - neutral) * gain). MediaPipe rarely drives blinks past ~0.8.
@@ -102,13 +110,18 @@ DEFAULT_TUNING = {
     # settle_seconds past the last unreadable frame: after a misfit, MediaPipe's tracking misreads ~4 more frames.
     "hold": {"max_tilt_deg": 30.0, "max_yaw_deg": 45.0, "max_pitch_deg": 45.0, "freeze_seconds": 3.0,
              "settle_seconds": 0.3},
+    # MediaPipe's blink pair bleeds a wink into the open eye (a Persona's clean right wink reads 0.3 / 0.5), while
+    # the eyelid gaps separate it (0.15 / 0.05 lid ratio). The blink level stays the pair's mean; gain times the
+    # learned eyelid closure difference decides which eye closes. Full effect within full_yaw_deg, gone fade_deg
+    # later: the far eye's lid gap is unreliable on a turned head.
+    "wink": {"enabled": True, "gain": 2.0, "full_yaw_deg": 15.0, "fade_deg": 10.0},
 }
 
 
 def shape_group(name: str) -> str:
     if name.startswith("eyeLook"):
         return "gaze"
-    if name.startswith(("eyeBlink", "eyeSquint", "eyeWide")):
+    if name.startswith(("eyeBlink", "eyeSquint", "eyeWide", "eyeClosure")):
         return "eyelids"
     if name.startswith("brow"):
         return "brows"
@@ -362,6 +375,18 @@ def head_pose(result, width: int, height: int) -> dict[str, float]:
     return pose
 
 
+def eye_closures(landmarks, width: int, height: int) -> dict[str, float]:
+    """Per-eye closure from the eyelid gap relative to the eye's width (that ratio is ~0.29 open, ~0.02 shut)."""
+    def point(index: int) -> np.ndarray:
+        return np.array((landmarks[index].x * width, landmarks[index].y * height))
+
+    closures = {}
+    for side, (outer, inner, lids) in EYELIDS.items():
+        gap = np.mean([np.linalg.norm(point(upper) - point(lower)) for upper, lower in lids])
+        closures["eyeClosure" + side] = float(1.0 - gap / np.linalg.norm(point(outer) - point(inner)) / 0.3)
+    return closures
+
+
 def gaze_quaternion(yaw_right: float, pitch_up: float) -> list[float]:
     """Head-relative eye rotation (x, y, z, w) in OpenXR axes; VRCFT-ALVR turns it back into (yaw, pitch)."""
     sy, cy = math.sin(-yaw_right / 2), math.cos(-yaw_right / 2)
@@ -393,7 +418,7 @@ class Tracker:
         self.auto = None
         if tuning["auto"]["enabled"]:
             saved = json.loads(self.auto_path.read_text()) if self.auto_path.exists() else {}
-            self.auto = AutoRange(PICO_ORDER, tuning["auto"], saved, self.calibration.neutral)
+            self.auto = AutoRange(PICO_ORDER + EYE_CLOSURES, tuning["auto"], saved, self.calibration.neutral)
         self.last_auto_save = time.time()
         self.filters = {name: OneEuro(**tuning["smoothing"][shape_group(name)]) for name in PICO_ORDER}
         self.output = {name: 0.0 for name in PICO_ORDER}
@@ -433,6 +458,7 @@ class Tracker:
 
         self.landmarks = result.face_landmarks[0]
         self.raw = {c.category_name: float(c.score) for c in result.face_blendshapes[0] if c.category_name != "_neutral"}
+        self.raw.update(eye_closures(self.landmarks, rgb.shape[1], rgb.shape[0]))
         self.last_face = now
         if self.face_since is None:
             self.face_since = now
@@ -472,15 +498,28 @@ class Tracker:
         return None
 
     def output_shapes(self, now: float):
-        gains, scaled = self.tuning["gain"], {}
+        scaled = self.scaled_shapes()
         for name in PICO_ORDER:
+            self.output[name] = self.filters[name](scaled[name], now)
+
+    def scaled_shapes(self) -> dict[str, float]:
+        gains, scaled = self.tuning["gain"], {}
+        for name in PICO_ORDER + EYE_CLOSURES:
             raw, gain = self.raw.get(name, 0.0), gains.get(name, 1.0)
             value = self.calibration.apply(name, raw, gain)
             scaled[name] = self.auto.apply(name, raw, gain, value) if self.auto else value
         for target, sources in self.tuning["blend"].items():
             scaled[target] = max([scaled[target]] + [w * scaled[s] for s, w in sources.items()])
-        for name in PICO_ORDER:
-            self.output[name] = self.filters[name](scaled[name], now)
+        wink = self.tuning["wink"]
+        if wink["enabled"] and EYE_CLOSURES[0] in self.raw:
+            fade = (wink["full_yaw_deg"] + wink["fade_deg"] - abs(self.pose.get("yaw", 0.0))) / wink["fade_deg"]
+            fade = min(max(fade, 0.0), 1.0)
+            left, right = scaled["eyeBlinkLeft"], scaled["eyeBlinkRight"]
+            mean = (left + right) / 2
+            half = wink["gain"] * (scaled["eyeClosureLeft"] - scaled["eyeClosureRight"]) / 2
+            scaled["eyeBlinkLeft"] = left + fade * (min(max(mean + half, 0.0), 1.0) - left)
+            scaled["eyeBlinkRight"] = right + fade * (min(max(mean - half, 0.0), 1.0) - right)
+        return scaled
 
     def gaze(self) -> tuple[list[float], list[float]]:
         o, limits = self.output, self.tuning["gaze_max_deg"]
