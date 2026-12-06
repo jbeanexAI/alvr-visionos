@@ -27,13 +27,18 @@ dm.log = print if "-v" in sys.argv else LOG.append
 
 
 class FakeCalibrator:
-    def __init__(self, scenario: Scenario, auto_correct: bool = True):
+    """Answers like the Space Calibrator fork (JB-LOCK.md), including its rejection of corrections over 5 cm or
+    3 degrees as sent or sooner than min_interval after the last one."""
+
+    def __init__(self, scenario: Scenario, auto_correct: bool = True, min_interval: float = 120.0):
         self.scenario = scenario
         self.auto_correct = auto_correct
+        self.min_interval = min_interval
         self.changed_at = 1000.0
         self.lock_events = 0
         self.last = None
         self.corrections: list[dict] = []
+        self.rejected: list[str] = []
         self.time = 0.0
 
     def status(self):
@@ -42,6 +47,16 @@ class FakeCalibrator:
                 "last_correction": self.last}
 
     def correct(self, correction_id, rotation, translation, blend_seconds, reason):
+        errors = []
+        if np.linalg.norm(translation) > 0.05:
+            errors.append("translation over 5 cm")
+        if math.degrees(2 * math.acos(min(1.0, abs(rotation[0])))) > 3.0:
+            errors.append("rotation over 3 degrees")
+        if self.last and self.time - self.last["at"] < self.min_interval:
+            errors.append("too soon after the last correction")
+        if errors:
+            self.rejected.append("; ".join(errors))
+            return {"v": 1, "type": "correct", "id": correction_id, "accepted": False, "error": "; ".join(errors)}
         self.corrections.append({"id": correction_id, "rotation": rotation, "translation": translation,
                                  "blend_seconds": blend_seconds, "reason": reason, "time": self.time})
         delta = np.eye(4)
@@ -61,7 +76,7 @@ class Sim:
         for name, value in params.items():
             setattr(self.params, name, value)
         self.spoken: list[str] = []
-        self.calibrator = FakeCalibrator(scenario)
+        self.calibrator = FakeCalibrator(scenario, min_interval=self.params.correction_interval)
         self.dir = Path(tempfile.mkdtemp(prefix="drift-test-"))
         self.monitor = dm.Monitor(self.params, self.dir, self.calibrator, say=self.spoken.append,
                                   autocorrect=autocorrect, clock=lambda: self.s.start + self.t)
@@ -70,6 +85,7 @@ class Sim:
         self.next_hand = 0.0
         self.base = scenario.base_stations()
         self.estimates: list[de.Estimate] = []
+        self.correction_records: list[dict] = []
 
     def run(self, seconds: float):
         end = self.t + seconds
@@ -92,6 +108,9 @@ class Sim:
             self.monitor.step(self.s.start + self.t)
             if self.monitor.estimates and (not self.estimates or self.monitor.estimates[-1] is not self.estimates[-1]):
                 self.estimates.append(self.monitor.estimates[-1])
+            record = self.monitor.last_correction
+            if record and (not self.correction_records or self.correction_records[-1]["id"] != record["id"]):
+                self.correction_records.append(record)
 
     def learn(self, timeout: float = 120.0):
         self.monitor.request_baseline()
@@ -142,17 +161,27 @@ class FitTests(unittest.TestCase):
             corrected = de.apply_correction(rotation, translation, pair.controller)
             np.testing.assert_allclose(corrected, pair.head @ pair.hand_in_head @ baselines[pair.hand], atol=1e-6)
 
-    def test_correction_is_capped_at_the_controllers(self):
-        estimate = de.Estimate(t=0, samples=(300, 300), bins=60, reasons=[], fitted=True)
-        estimate.correction_yaw = math.radians(-6.0)
-        estimate.centroid = np.array([3.0, 1.2, -2.0])
-        estimate.correction_translation = estimate.centroid + np.array([0.0, 0.0, 0.09]) - \
-            de.rotation_y(estimate.correction_yaw) @ estimate.centroid
-        rotation, translation, shift_cm, yaw_deg = de.correction(estimate, de.Params())
-        self.assertAlmostEqual(shift_cm, 5.0, places=6)
-        self.assertAlmostEqual(yaw_deg, -3.0, places=6)
-        moved = de.quat_to_matrix(rotation) @ estimate.centroid + translation
-        np.testing.assert_allclose(moved - estimate.centroid, [0, 0, 0.05], atol=1e-5)
+    def test_correction_stays_within_space_calibrators_caps(self):
+        # Space Calibrator rejects a translation over 5 cm as sent, which includes the yaw's lever arm from the
+        # universe origin, or a rotation over 3 degrees. The correction is scaled down as a whole to fit.
+        for centroid, expected_scale in (((0.0, 1.2, 0.0), 0.5), ((3.0, 1.2, -2.0), None)):
+            with self.subTest(centroid=centroid):
+                estimate = de.Estimate(t=0, samples=(300, 300), bins=60, reasons=[], fitted=True)
+                estimate.correction_yaw = math.radians(-6.0)
+                estimate.centroid = np.array(centroid)
+                estimate.correction_translation = estimate.centroid + np.array([0.0, 0.0, 0.09]) - \
+                    de.rotation_y(estimate.correction_yaw) @ estimate.centroid
+                rotation, translation, shift_cm, yaw_deg = de.correction(estimate, de.Params())
+                angle = math.degrees(2 * math.acos(min(1.0, rotation[0])))
+                print(f"    centroid {centroid}: yaw {yaw_deg:+.3f} deg, shift {shift_cm:.3f} cm, "
+                      f"translation sent {np.linalg.norm(translation) * 100:.3f} cm")
+                self.assertLessEqual(angle, 3.0)
+                self.assertLessEqual(np.linalg.norm(translation), 0.05)
+                self.assertAlmostEqual(yaw_deg / -6.0, shift_cm / 9.0, places=6)
+                if expected_scale:
+                    self.assertAlmostEqual(yaw_deg / -6.0, expected_scale, places=4)
+                moved = de.quat_to_matrix(rotation) @ estimate.centroid + translation
+                np.testing.assert_allclose(moved - estimate.centroid, [0, 0, shift_cm / 100], atol=1e-5)
 
 
 class MonitorTests(unittest.TestCase):
@@ -290,9 +319,14 @@ class MonitorTests(unittest.TestCase):
         sim.run(600)
         corrections = sim.calibrator.corrections
         self.assertGreaterEqual(len(corrections), 2, corrections)
-        shifts = [math.degrees(2 * math.atan2(c["rotation"][2], c["rotation"][0])) for c in corrections]
-        print(f"    correction yaws {np.round(shifts, 3)}")
-        self.assertAlmostEqual(abs(shifts[0]), 3.0, places=6)
+        self.assertEqual(sim.calibrator.rejected, [])
+        yaws = [math.degrees(2 * math.atan2(c["rotation"][2], c["rotation"][0])) for c in corrections]
+        sent = [np.linalg.norm(c["translation"]) * 100 for c in corrections]
+        shifts = [r["shift_cm"] for r in sim.correction_records]
+        print(f"    correction yaws {np.round(yaws, 3)} deg, shifts at the controllers {np.round(shifts, 3)} cm, "
+              f"translations sent {np.round(sent, 3)} cm")
+        self.assertTrue(abs(yaws[0]) > 2.99 or sent[0] > 4.99 or shifts[0] > 4.99,
+                        "the first correction should be at a cap")
         vector, yaw = sim.s.true_drift_at(np.array(sim.estimates[-1].centroid))
         print(f"    after {len(corrections)} corrections: {np.round(vector, 3)} cm, yaw {yaw:+.3f} deg")
         self.assertLess(np.linalg.norm(vector), 0.6)
