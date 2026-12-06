@@ -91,6 +91,9 @@ DEFAULT_TUNING = {
         "sample_hz": 10.0,
         "rest_seconds": 120.0,
         "rest_percentile": 45.0,
+        # A relaxed Persona's chin raise reads well above zero (0.1-0.45, drifting over a session) but drops to 0 while
+        # smiling or talking, so the usual percentile lands below the idle face and a neutral face shows a frown.
+        "rest_percentile_by_shape": {"mouthShrugLower": 70.0},
         # The learned rest never rises more than this above the calibrated neutral, so a held expression (eyes shut
         # while sleeping, a long smile) doesn't become the new rest and fade out. Resting eyelids alone drift ~0.2
         # (fatigue, looking down), and shut eyes read ~0.8.
@@ -106,6 +109,9 @@ DEFAULT_TUNING = {
     },
     # target <- weight * source, applied after scaling: MediaPipe reads a Persona's frown mostly as a chin raise.
     "blend": {"mouthFrownLeft": {"mouthShrugLower": 0.8}, "mouthFrownRight": {"mouthShrugLower": 0.8}},
+    # A source passes through (x - deadzone) / (1 - deadzone) before blending. A relaxed chin raise wanders around its
+    # rest, more as the head pitches up or down, and a hard frown reads ~0.8.
+    "blend_deadzone": {"mouthShrugLower": 0.3},
     # Speech opens the jaw only ~0.2-0.45 of a wide-open mouth, which barely parts many avatars' lips. After scaling,
     # x -> ((x - deadzone) / (1 - deadzone)) ** gamma lifts small openings (0.2 -> 0.36, 0.45 -> 0.61) and keeps 0
     # and 1; the deadzone keeps a resting mouth shut.
@@ -333,6 +339,10 @@ class AutoRange:
             return
         recent = self.recent(self.rest_count)
         rests = np.percentile(recent, self.config["rest_percentile"], axis=0)
+        for name, percentile in self.config.get("rest_percentile_by_shape", {}).items():
+            if name in self.names:
+                i = self.names.index(name)
+                rests[i] = np.percentile(recent[:, i], percentile)
         centers = np.median(recent, axis=0)
         window = self.recent(self.capacity)
         k = max(3, int(len(window) * self.config["peak_top_fraction"]))
@@ -515,8 +525,11 @@ class Tracker:
             raw, gain = self.raw.get(name, 0.0), gains.get(name, 1.0)
             value = self.calibration.apply(name, raw, gain)
             scaled[name] = self.auto.apply(name, raw, gain, value) if self.auto else value
+        deadzones = self.tuning.get("blend_deadzone", {})
         for target, sources in self.tuning["blend"].items():
-            scaled[target] = max([scaled[target]] + [w * scaled[s] for s, w in sources.items()])
+            blended = [w * max(scaled[s] - deadzones.get(s, 0.0), 0.0) / (1.0 - deadzones.get(s, 0.0))
+                       for s, w in sources.items()]
+            scaled[target] = max([scaled[target]] + blended)
         for name, curve in self.tuning["curve"].items():
             opening = max(scaled[name] - curve["deadzone"], 0.0) / (1.0 - curve["deadzone"])
             scaled[name] = opening ** curve["gamma"]
