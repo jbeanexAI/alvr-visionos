@@ -13,7 +13,8 @@ the two don't fight over the module.
 
 The neutral face is calibrated from the first ~2 s of tracking and saved to calibration.json; hold a relaxed face
 when the tracker starts. After that, each shape's rest and peak are learned while tracking and saved to
-autorange.json, so expressions reach full strength without hand-set gains. Console keys: c = recalibrate, q = quit.
+autorange.json, so expressions reach full strength without hand-set gains. Frames where the face is upside down or
+turned far from the camera hold the last expression instead (tuning["hold"]). Console keys: c = recalibrate, q = quit.
 GET /state.json and POST /recalibrate on the status port (9962) do the same remotely.
 """
 
@@ -94,6 +95,13 @@ DEFAULT_TUNING = {
     },
     # target <- weight * source, applied after scaling: MediaPipe reads a Persona's frown mostly as a chin raise.
     "blend": {"mouthFrownLeft": {"mouthShrugLower": 0.8}, "mouthFrownRight": {"mouthShrugLower": 0.8}},
+    # MediaPipe misfits a face that is rotated in the image (the head-locked camera swings under the face when looking
+    # steeply down, and the Persona comes out upside down; MediaPipe then reports a ~50 degree tilt) or turned far
+    # from the camera, and reports random shapes. Those frames hold the last expression, relax to neutral after
+    # freeze_seconds, and are kept out of calibration. Readable frames stay within ~20 degrees of tilt. The hold lasts
+    # settle_seconds past the last unreadable frame: after a misfit, MediaPipe's tracking misreads ~4 more frames.
+    "hold": {"max_tilt_deg": 30.0, "max_yaw_deg": 45.0, "max_pitch_deg": 45.0, "freeze_seconds": 3.0,
+             "settle_seconds": 0.3},
 }
 
 
@@ -339,6 +347,21 @@ class AutoRange:
         return {"rest": dict(self.rest), "peak": dict(self.peak)}
 
 
+def head_pose(result, width: int, height: int) -> dict[str, float]:
+    """tilt: direction from the eyes to the mouth in the image (0 upright, +-90 sideways, 180 upside down).
+    pitch and yaw: the head's rotation relative to the camera, from the facial transformation matrix."""
+    lm = result.face_landmarks[0]
+    eyes = ((lm[33].x + lm[263].x) / 2 * width, (lm[33].y + lm[263].y) / 2 * height)
+    mouth = ((lm[13].x + lm[14].x) / 2 * width, (lm[13].y + lm[14].y) / 2 * height)
+    pose = {"tilt": math.degrees(math.atan2(mouth[0] - eyes[0], mouth[1] - eyes[1])), "pitch": 0.0, "yaw": 0.0}
+    if result.facial_transformation_matrixes:
+        rotation = np.asarray(result.facial_transformation_matrixes[0])[:3, :3]
+        rotation = rotation / np.linalg.norm(rotation[:, 0])
+        pose["pitch"] = math.degrees(math.atan2(-rotation[1, 2], rotation[2, 2]))
+        pose["yaw"] = math.degrees(math.asin(min(max(rotation[0, 2], -1.0), 1.0)))
+    return pose
+
+
 def gaze_quaternion(yaw_right: float, pitch_up: float) -> list[float]:
     """Head-relative eye rotation (x, y, z, w) in OpenXR axes; VRCFT-ALVR turns it back into (yaw, pitch)."""
     sy, cy = math.sin(-yaw_right / 2), math.cos(-yaw_right / 2)
@@ -357,6 +380,7 @@ class Tracker:
             running_mode=vision.RunningMode.VIDEO,
             num_faces=1,
             output_face_blendshapes=True,
+            output_facial_transformation_matrixes=True,
             min_face_detection_confidence=0.5,
             min_face_presence_confidence=0.5,
             min_tracking_confidence=0.5,
@@ -374,6 +398,10 @@ class Tracker:
         self.filters = {name: OneEuro(**tuning["smoothing"][shape_group(name)]) for name in PICO_ORDER}
         self.output = {name: 0.0 for name in PICO_ORDER}
         self.raw: dict[str, float] = {}
+        self.pose: dict[str, float] = {}
+        self.held: str | None = None
+        self.held_since: float | None = None
+        self.settle_until = 0.0
         self.frame = None
         self.landmarks = None
         self.face_since: float | None = None
@@ -397,6 +425,7 @@ class Tracker:
         if not result.face_blendshapes:
             self.landmarks = None
             self.face_since = None
+            self.held = self.held_since = None
             if now - self.last_face > 0.3:
                 for name in self.output:
                     self.output[name] *= 0.8
@@ -407,6 +436,19 @@ class Tracker:
         self.last_face = now
         if self.face_since is None:
             self.face_since = now
+        self.pose = head_pose(result, rgb.shape[1], rgb.shape[0])
+        self.held = self.unreadable(self.pose)
+        if self.held:
+            self.settle_until = now + self.tuning["hold"]["settle_seconds"]
+        elif now < self.settle_until:
+            self.held = "settling"
+        if self.held:
+            self.held_since = self.held_since or now
+            if now - self.held_since > self.tuning["hold"]["freeze_seconds"]:
+                for name in self.output:
+                    self.output[name] *= 0.8
+            return True
+        self.held_since = None
         if not self.calibration.neutral and not self.calibration.collecting and now - self.face_since > 1.0:
             self.calibration.start()
         if self.calibration.collecting:
@@ -420,6 +462,14 @@ class Tracker:
 
         self.output_shapes(now)
         return True
+
+    def unreadable(self, pose: dict[str, float]) -> str | None:
+        limits = self.tuning["hold"]
+        if abs(pose["tilt"]) > limits["max_tilt_deg"]:
+            return "tilted"
+        if abs(pose["yaw"]) > limits["max_yaw_deg"] or abs(pose["pitch"]) > limits["max_pitch_deg"]:
+            return "turned"
+        return None
 
     def output_shapes(self, now: float):
         gains, scaled = self.tuning["gain"], {}
@@ -562,7 +612,7 @@ def main():
     reader.start()
     print("Keys: c = recalibrate, q = quit", flush=True)
 
-    last_index, processed, faces, ages = -1, 0, 0, []
+    last_index, processed, faces, held, ages = -1, 0, 0, 0, []
     window_start = time.time()
     fps = 0.0
     try:
@@ -582,13 +632,16 @@ def main():
             sender.sendto(tracker.packet(), vrcft)
             processed += 1
             faces += had_face
+            held += bool(tracker.held)
             if capture_time:
                 ages.append((time.time() - capture_time) * 1000)
 
             with status.lock:
                 status.state = {
                     "frame_index": last_index, "capture_time": capture_time, "processed_at": time.time(),
-                    "face": had_face, "calibrating": tracker.calibration.collecting,
+                    "face": had_face, "held": tracker.held,
+                    "pose": {name: round(value, 1) for name, value in tracker.pose.items()},
+                    "calibrating": tracker.calibration.collecting,
                     "raw": tracker.raw, "output": tracker.output, "neutral": tracker.calibration.neutral,
                     "auto": tracker.auto.snapshot() if tracker.auto else None,
                     "gaze": dict(zip(("left", "right"), tracker.gaze())), "stream": reader.connected_to,
@@ -606,10 +659,11 @@ def main():
                     # The headset stamps frames with its own clock, so a skewed PC clock makes this meaningless.
                     age = (f"{median_age:.0f} ms" if -50 < median_age < 2000
                            else f"n/a (headset and PC clocks differ by {median_age / 1000:+.1f} s)")
-                print(f"{fps:4.1f} fps | face {faces / max(processed, 1):4.0%} | capture-to-send {age} | "
+                print(f"{fps:4.1f} fps | face {faces / max(processed, 1):4.0%} | held {held / max(processed, 1):4.0%} | "
+                      f"capture-to-send {age} | "
                       f"blink L {o['eyeBlinkLeft']:.2f} R {o['eyeBlinkRight']:.2f} | jaw {o['jawOpen']:.2f} | "
                       f"smile L {o['mouthSmileLeft']:.2f} R {o['mouthSmileRight']:.2f}", flush=True)
-                processed, faces, ages, window_start = 0, 0, [], time.time()
+                processed, faces, held, ages, window_start = 0, 0, 0, [], time.time()
     except KeyboardInterrupt:
         pass
     finally:
