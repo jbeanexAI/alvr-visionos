@@ -403,6 +403,13 @@ class Monitor:
         pairs = [pair for pair in self.pairs if pair.t >= start]
         baselines = {index: de.baseline_matrix(self.baseline["hands"][name]) for index, name in enumerate(de.HANDS)}
         estimate = de.fit_drift(pairs, baselines, p, t)
+        # Each offset is specific to how that controller sits in its strap.
+        learned_with = self.baseline.get("controllers") or {}
+        for name in de.HANDS:
+            serial = (self.devices.get(name) or {}).get("serial")
+            if learned_with.get(name) and serial and serial != learned_with[name]:
+                estimate.reasons.append(f"controller changed since the baseline: {name} is {serial}, "
+                                        f"was {learned_with[name]}")
         self.estimates.append(estimate)
         self.window_stats["windows"] += 1
         rejected = {k: v for k, v in self.window_samples.items() if k not in ("samples", "accepted")}
