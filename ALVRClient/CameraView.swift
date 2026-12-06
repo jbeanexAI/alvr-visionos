@@ -95,6 +95,11 @@ struct CameraView: View {
             await model.prepare()
             model.start()
         }
+        .onDisappear {
+            // Otherwise the capture session outlives the view, and the next immersive session starts a second one on
+            // the same Persona camera.
+            model.stop()
+        }
     }
 }
 
