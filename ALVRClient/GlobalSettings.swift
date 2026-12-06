@@ -26,6 +26,7 @@ struct GlobalSettings: Codable {
     var emulatedPinchInteractions: Bool = false
     var fovRenderScale: Float = 1.0
     var forceMipmapEyeTracking = false
+    var diyEyeTrackedFoveation = false
     var targetHandsAtRoundtripLatency = false
     var enablePersonaFaceTracking = false
     var showFaceTrackingDebug = false
@@ -61,6 +62,7 @@ struct GlobalSettings: Codable {
         self.emulatedPinchInteractions = try container.decodeIfPresent(Bool.self, forKey: .emulatedPinchInteractions) ?? self.emulatedPinchInteractions
         self.fovRenderScale = try container.decodeIfPresent(Float.self, forKey: .fovRenderScale) ?? self.fovRenderScale
         self.forceMipmapEyeTracking = try container.decodeIfPresent(Bool.self, forKey: .forceMipmapEyeTracking) ?? self.forceMipmapEyeTracking
+        self.diyEyeTrackedFoveation = try container.decodeIfPresent(Bool.self, forKey: .diyEyeTrackedFoveation) ?? self.diyEyeTrackedFoveation
         self.targetHandsAtRoundtripLatency = try container.decodeIfPresent(Bool.self, forKey: .targetHandsAtRoundtripLatency) ?? self.targetHandsAtRoundtripLatency
         self.enablePersonaFaceTracking = try container.decodeIfPresent(Bool.self, forKey: .enablePersonaFaceTracking) ?? self.enablePersonaFaceTracking
         self.showFaceTrackingDebug = try container.decodeIfPresent(Bool.self, forKey: .showFaceTrackingDebug) ?? self.showFaceTrackingDebug

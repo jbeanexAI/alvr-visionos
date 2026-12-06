@@ -271,6 +271,16 @@ struct Entry: View {
                         }
                         .toggleStyle(.switch)
 #endif
+                        Toggle(isOn: $gStore.settings.diyEyeTrackedFoveation) {
+                            Text("DIY Eye-Tracked Foveated Encoding (Experimental)")
+                            Text("*Sends your gaze from the ALVR eye tracking broadcast so an ALVR v21 streamer keeps the sharp center of the image where you look. Needs the RealityKit renderer, the ALVR broadcast started from Control Center (long click View Recording), and eye-tracked foveated encoding turned on in the streamer's face tracking settings.")
+                                .font(.system(size: 10))
+                        }
+                        .toggleStyle(.switch)
+                        .onChange(of: gStore.settings.diyEyeTrackedFoveation) {
+                            saveAction()
+                        }
+
                         Toggle(isOn: $gStore.settings.enablePersonaFaceTracking) {
                             Text("Use Spatial Persona for Face Tracking (Beta)")
                             Text("*Currently requires RealityKit renderer")

@@ -84,6 +84,7 @@ class NotificationManager: ObservableObject {
     func updateSingleton() {
         WorldTracker.shared.eyeX = (self.xReg.asFloat - 0.5) * 1.0
         WorldTracker.shared.eyeY = ((1.0 - self.yReg.asFloat) - 0.5) * 1.0
+        WorldTracker.shared.eyeTrackingLastUpdateTime = CACurrentMediaTime()
     }
 
     init() {

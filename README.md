@@ -20,3 +20,13 @@ Build the core (needs rustup with the `aarch64-apple-ios` target and cbindgen), 
 The core is built for iOS with the default Rust toolchain and retagged for visionOS in
 `ALVRClient/ALVRClientCore.xcframework`.
 
+### DIY eye-tracked foveated encoding
+
+visionOS doesn't give apps the user's gaze. With **DIY Eye-Tracked Foveated Encoding** (Advanced Settings, off by
+default), the client sends the gaze read by the ALVR eye tracking broadcast as ALVR's combined eye gaze, and the
+streamer moves the sharp center of foveated encoding there.
+
+- Headset: RealityKit renderer, and the ALVR broadcast started from Control Center (long press View Recording).
+- Streamer: Video > Foveated encoding on; Headset > Face tracking on, with Eye-tracked foveated encoding on (SteamVR
+  restart) and Eye tracking OSC override off. Turn Social presence off unless the headset's eye gaze should also go to
+  VRChat or VRCFaceTracking.

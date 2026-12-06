@@ -482,6 +482,7 @@ class WorldTracker {
     var eyeY: Float = 0.0
     var eyeIsMipmapMethod: Bool = true
     var eyeTrackingActive: Bool = false
+    var eyeTrackingLastUpdateTime: Double = 0.0
     
     var lastSkeletonLeft:[AlvrPose]? = nil
     var lastSkeletonRight:[AlvrPose]? = nil
@@ -2594,6 +2595,65 @@ class WorldTracker {
     /// Last `[home]` report logged per connected controller, so a line is written only when something changes.
     var homeButtonReports: [ObjectIdentifier: String] = [:]
     
+    // The point the screen-recording eye tracker (eyeX/eyeY) says the user looks at, head-local and
+    // mirrored through the head (+Z is behind it): simd_look(at:) of it is an orientation whose -Z
+    // axis follows the gaze.
+    func eyeTrackingDirectionTarget() -> simd_float3 {
+        var directionTarget = simd_float3()
+        if eyeIsMipmapMethod {
+            if eyeX < 0.0 {
+                directionTarget.x = -eyeX * 0.5 * (DummyMetalRenderer.renderTangents[0].x) * 50.0 // left
+            }
+            else {
+                directionTarget.x = -eyeX * 0.7435 * (DummyMetalRenderer.renderTangents[0].y) * 50.0 // right
+            }
+            if eyeY < 0.0 {
+                directionTarget.y = eyeY * 0.65209925 * (DummyMetalRenderer.renderTangents[0].z) * 50.0 // top
+            }
+            else {
+                directionTarget.y = eyeY * 0.5784546 * (DummyMetalRenderer.renderTangents[0].w) * 50.0 // bottom
+            }
+            directionTarget.z = 50.0
+            return directionTarget
+        }
+
+        //let val = Float(sin(CACurrentMediaTime() * 0.125) + 1.0)
+        let panelWidth = max(DummyMetalRenderer.renderTangents[0].x, DummyMetalRenderer.renderTangents[1].x) + max(DummyMetalRenderer.renderTangents[0].y, DummyMetalRenderer.renderTangents[1].y)
+        //let panelWidth = DummyMetalRenderer.renderTangents[0].x + DummyMetalRenderer.renderTangents[1].x
+        let panelHeight = max(DummyMetalRenderer.renderTangents[0].z, DummyMetalRenderer.renderTangents[1].z) + max(DummyMetalRenderer.renderTangents[0].w, DummyMetalRenderer.renderTangents[1].w)
+        var eyeXMod = eyeX
+        var eyeYMod = eyeY
+        if eyeXMod < 0.0 {
+            eyeXMod *= DummyMetalRenderer.renderTangents[0].x * 0.5 // left
+        }
+        else {
+            eyeXMod *= DummyMetalRenderer.renderTangents[0].y * 2.0 // right
+        }
+        if eyeYMod > 0.0 {
+            eyeYMod *= DummyMetalRenderer.renderTangents[0].w * 1.3511884 // bottom
+        }
+        else {
+            eyeYMod *= DummyMetalRenderer.renderTangents[0].z * 2.0 // top
+        }
+        
+        // wtf
+        if eyeXMod > 0.0 {
+            eyeYMod -= eyeXMod * 0.5912685
+        }
+        //directionTarget.x = -eyeXMod * panelWidth * 50.0 // left
+        //directionTarget.y = eyeY * panelHeight * 50.0 // top
+        //directionTarget.z = 50.0
+        directionTarget.x = -eyeXMod * panelWidth * rk_panel_depth * 0.5 * 0.5
+        directionTarget.y = eyeYMod * panelHeight * rk_panel_depth * 0.5 * 0.5
+        directionTarget.z = rk_panel_depth * 0.5
+        return directionTarget
+    }
+
+    // eyeTrackingActive alone can stay set after the RealityKit renderer stops updating it
+    func isEyeTrackingFresh() -> Bool {
+        return eyeTrackingActive && CACurrentMediaTime() - eyeTrackingLastUpdateTime < 1.0
+    }
+
     // TODO: figure out how stable Apple's predictions are into the future
     // targetTimestamp: The timestamp of the pose we will send to ALVR--capped by how far we can predict forward.
     // realTargetTimestamp: The timestamp we tell ALVR, which always includes the full round-trip prediction.
@@ -2954,20 +3014,7 @@ class WorldTracker {
 #endif
         }
         else if eyeIsMipmapMethod {
-            var directionTarget = simd_float3()
-            if eyeX < 0.0 {
-                directionTarget.x = -eyeX * 0.5 * (DummyMetalRenderer.renderTangents[0].x) * 50.0 // left
-            }
-            else {
-                directionTarget.x = -eyeX * 0.7435 * (DummyMetalRenderer.renderTangents[0].y) * 50.0 // right
-            }
-            if eyeY < 0.0 {
-                directionTarget.y = eyeY * 0.65209925 * (DummyMetalRenderer.renderTangents[0].z) * 50.0 // top
-            }
-            else {
-                directionTarget.y = eyeY * 0.5784546 * (DummyMetalRenderer.renderTangents[0].w) * 50.0 // bottom
-            }
-            directionTarget.z = 50.0
+            let directionTarget = eyeTrackingDirectionTarget()
             
             let directionL = viewTransforms[0].columns.3.asFloat3() - directionTarget
             let directionR = viewTransforms[1].columns.3.asFloat3() - directionTarget
@@ -2991,36 +3038,7 @@ class WorldTracker {
 #endif
         }
         else {
-            //let val = Float(sin(CACurrentMediaTime() * 0.125) + 1.0)
-            let panelWidth = max(DummyMetalRenderer.renderTangents[0].x, DummyMetalRenderer.renderTangents[1].x) + max(DummyMetalRenderer.renderTangents[0].y, DummyMetalRenderer.renderTangents[1].y)
-            //let panelWidth = DummyMetalRenderer.renderTangents[0].x + DummyMetalRenderer.renderTangents[1].x
-            let panelHeight = max(DummyMetalRenderer.renderTangents[0].z, DummyMetalRenderer.renderTangents[1].z) + max(DummyMetalRenderer.renderTangents[0].w, DummyMetalRenderer.renderTangents[1].w)
-            var directionTarget = simd_float3()
-            var eyeXMod = eyeX
-            var eyeYMod = eyeY
-            if eyeXMod < 0.0 {
-                eyeXMod *= DummyMetalRenderer.renderTangents[0].x * 0.5 // left
-            }
-            else {
-                eyeXMod *= DummyMetalRenderer.renderTangents[0].y * 2.0 // right
-            }
-            if eyeYMod > 0.0 {
-                eyeYMod *= DummyMetalRenderer.renderTangents[0].w * 1.3511884 // bottom
-            }
-            else {
-                eyeYMod *= DummyMetalRenderer.renderTangents[0].z * 2.0 // top
-            }
-            
-            // wtf
-            if eyeXMod > 0.0 {
-                eyeYMod -= eyeXMod * 0.5912685
-            }
-            //directionTarget.x = -eyeXMod * panelWidth * 50.0 // left
-            //directionTarget.y = eyeY * panelHeight * 50.0 // top
-            //directionTarget.z = 50.0
-            directionTarget.x = -eyeXMod * panelWidth * rk_panel_depth * 0.5 * 0.5
-            directionTarget.y = eyeYMod * panelHeight * rk_panel_depth * 0.5 * 0.5
-            directionTarget.z = rk_panel_depth * 0.5
+            let directionTarget = eyeTrackingDirectionTarget()
             
             let directionL = viewTransforms[0].columns.3.asFloat3() - directionTarget
             let directionR = viewTransforms[1].columns.3.asFloat3() - directionTarget
@@ -3028,10 +3046,6 @@ class WorldTracker {
             let orientR = simd_look(at: -directionR)
             qL = leftOrientation * simd_quaternion(orientL)
             qR = rightOrientation * simd_quaternion(orientR)
-
-            if leftIsPinching {
-                //print(eyeXMod, eyeYMod, val)
-            }
         
             let directionTargetApple = appleOriginFromAnchor * directionTarget.asFloat4_1()
 #if false
@@ -3048,15 +3062,21 @@ class WorldTracker {
         eyeGazeRightPtr?[0] = AlvrPose(qR, rightTransform.columns.3.asFloat3())
 
         // ALVR v21 takes gazes as head-local orientations whose -Z axis follows the gaze. The per-eye
-        // ones feed the streamer's face tracking output.
+        // ones feed the streamer's face tracking output, the combined one moves its foveation center.
         var eyeGazeLeftLocalPtr: UnsafeMutablePointer<AlvrQuat>? = nil
         var eyeGazeRightLocalPtr: UnsafeMutablePointer<AlvrQuat>? = nil
-        if self.fbFaceTrackingValid || eyeTrackingActive {
+        if self.fbFaceTrackingValid || isEyeTrackingFresh() {
             let headOrientationInverse = simd_quaternion(transform).inverse
             eyeGazeLeftLocalPtr = UnsafeMutablePointer<AlvrQuat>.allocate(capacity: 1)
             eyeGazeRightLocalPtr = UnsafeMutablePointer<AlvrQuat>.allocate(capacity: 1)
             eyeGazeLeftLocalPtr?[0] = AlvrQuat(headOrientationInverse * qL)
             eyeGazeRightLocalPtr?[0] = AlvrQuat(headOrientationInverse * qR)
+        }
+
+        var combinedEyeGazePtr: UnsafeMutablePointer<AlvrQuat>? = nil
+        if ALVRClientApp.gStore.settings.diyEyeTrackedFoveation && isEyeTrackingFresh() {
+            combinedEyeGazePtr = UnsafeMutablePointer<AlvrQuat>.allocate(capacity: 1)
+            combinedEyeGazePtr?[0] = AlvrQuat(simd_quaternion(simd_look(at: eyeTrackingDirectionTarget())))
         }
         
         // MARK: - Hand poses and various interop for Q3 heuristics
@@ -3696,10 +3716,10 @@ class WorldTracker {
 
         EventHandler.shared.outgoingWorker.enqueue {
             // Upstream API, combined gaze only
-            //alvr_send_tracking(reportedTargetTimestampNS, trackingMotions, UInt64(trackingMotions.count), [UnsafePointer(skeletonLeftPtr), UnsafePointer(skeletonRightPtr)], nil)
+            //alvr_send_tracking(reportedTargetTimestampNS, trackingMotions, UInt64(trackingMotions.count), [UnsafePointer(skeletonLeftPtr), UnsafePointer(skeletonRightPtr)], UnsafePointer(combinedEyeGazePtr))
             
             // Fork API (ALVR submodule), adds the per-eye gazes and face expressions
-            alvr_send_tracking_and_face_data(reportedTargetTimestampNS, trackingMotions, UInt64(trackingMotions.count), [UnsafePointer(skeletonLeftPtr), UnsafePointer(skeletonRightPtr)], nil, [UnsafePointer(eyeGazeLeftLocalPtr), UnsafePointer(eyeGazeRightLocalPtr)], UnsafePointer(fbFaceExpressions))
+            alvr_send_tracking_and_face_data(reportedTargetTimestampNS, trackingMotions, UInt64(trackingMotions.count), [UnsafePointer(skeletonLeftPtr), UnsafePointer(skeletonRightPtr)], UnsafePointer(combinedEyeGazePtr), [UnsafePointer(eyeGazeLeftLocalPtr), UnsafePointer(eyeGazeRightLocalPtr)], UnsafePointer(fbFaceExpressions))
 
             if self.needsRecenterTrigger {
                 // TODO raycast to the nearest wall/TV
@@ -3712,6 +3732,7 @@ class WorldTracker {
             eyeGazeRightPtr?.deallocate()
             eyeGazeLeftLocalPtr?.deallocate()
             eyeGazeRightLocalPtr?.deallocate()
+            combinedEyeGazePtr?.deallocate()
             skeletonLeftPtr?.deallocate()
             skeletonRightPtr?.deallocate()
             fbFaceExpressions?.deallocate()
