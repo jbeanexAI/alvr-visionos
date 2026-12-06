@@ -98,6 +98,32 @@ struct CameraView: View {
     }
 }
 
+/// Persona face tracking for the Metal renderer, which has no RealityKit scene to host the head-locked camera
+/// attachment. The camera anchor is this window, so the Persona is seen from wherever the window sits.
+struct FaceCameraWindow: View {
+    @Environment(\.dismissWindow) private var dismissWindow
+
+    var body: some View {
+        CameraView(enableDebug: ALVRClientApp.gStore.settings.showFaceTrackingDebug)
+            .frame(width: 320, height: 240)
+            .cameraAnchor(isActive: true)
+            .task {
+                // Close with the stream: a leftover window keeps visionOS from bringing the main window back.
+                var sawStream = false
+                let opened = Date()
+                while !Task.isCancelled {
+                    if MetalClientSystem.isRendering {
+                        sawStream = true
+                    } else if sawStream || Date().timeIntervalSince(opened) > 60 {
+                        dismissWindow(id: "FaceCamera")
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+            }
+    }
+}
+
 struct DetectedFace: Identifiable, Equatable {
     let id = UUID()
     let boundingBox: CGRect // in image pixel coordinates

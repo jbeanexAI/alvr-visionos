@@ -11,6 +11,7 @@ struct EntryControls: View {
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
     @Environment(\.dismissWindow) private var dismissWindow
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject var eventHandler = EventHandler.shared
     @EnvironmentObject var gStore: GlobalSettingsStore
     
@@ -89,6 +90,10 @@ struct EntryControls: View {
                     }
                     else {
                         await openImmersiveSpace(id: "MetalClient")
+                        if gStore.settings.faceCameraWindow
+                            && (gStore.settings.enablePersonaFaceTracking || gStore.settings.faceAnalysisOnDesktop) {
+                            openWindow(id: "FaceCamera")
+                        }
                     }
                     VideoHandler.applyRefreshRate(videoFormat: EventHandler.shared.videoFormat)
                     if gStore.settings.dismissWindowOnEnter {

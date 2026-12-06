@@ -200,6 +200,16 @@ struct ALVRClientApp: App {
         }
         .windowResizability(.contentSize)
 
+        // Experimental: Persona face tracking with the Metal renderer. Opened with the MetalClient space and closed
+        // by itself when the stream ends; never restored or launched on its own.
+        WindowGroup(id: "FaceCamera") {
+            FaceCameraWindow()
+        }
+        .windowStyle(.plain)
+        .windowResizability(.contentSize)
+        .restorationBehavior(.disabled)
+        .defaultLaunchBehavior(.suppressed)
+
         // Offline test space: the real Metal renderer, entered with no streamer
         // connected, which is the state that already draws the room wireframe.
         // Deliberately contains no UI of its own — the input debug window stays

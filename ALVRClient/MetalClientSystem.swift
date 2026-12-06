@@ -43,9 +43,14 @@ class MetalClientSystem {
         }
     }
     
+    // True while the render loop runs; FaceCameraWindow closes itself when it goes false.
+    static var isRendering = false
+
     func renderLoop() {
     
         layerRenderer.waitUntilRunning()
+        MetalClientSystem.isRendering = true
+        defer { MetalClientSystem.isRendering = false }
         
         layerRenderer.onSpatialEvent = { eventCollection in
             for event in eventCollection {
