@@ -697,8 +697,10 @@ class WorldTracker {
         Task {
             await processWorldTrackingUpdates()
         }
+        let handProvider: HandTrackingProvider = handTracking
+        let worldProvider: WorldTrackingProvider = worldTracking
         Task {
-            await processHandTrackingUpdates()
+            await processHandTrackingUpdates(handProvider, worldProvider)
         }
 
         objc_sync_enter(controllerLock)
@@ -867,12 +869,16 @@ class WorldTracker {
         }
     }
     
-    func processHandTrackingUpdates() async {
+    func processHandTrackingUpdates(_ handTracking: HandTrackingProvider, _ worldTracking: WorldTrackingProvider) async {
+        if await ALVRClientApp.gStore.settings.handPoseStream {
+            HandPoseServer.shared.start()
+        }
         for await update in handTracking.anchorUpdates {
             switch update.event {
             case .added, .updated:
                 //print(update.timestamp - lastHandsUpdatedTs)
                 lastHandsUpdatedTs = update.timestamp
+                HandPoseServer.shared.record(update.anchor, worldTracking: worldTracking)
                 break
             case .removed:
                 break
@@ -3531,6 +3537,7 @@ class WorldTracker {
         // Did Apple change their headset transform to not be the average of the view transforms maybe?
         // OpenXR defines the headset pose as the average of the two view transforms, so we have to do this anyhow.
         let avgViewTransformXYZ = (EventHandler.shared.viewTransforms[0].columns.3.asFloat3() + EventHandler.shared.viewTransforms[1].columns.3.asFloat3()) * 0.5
+        HandPoseServer.shared.setHeadOffset(avgViewTransformXYZ)
         let headPose = AlvrPose(simd_quaternion(transform), transform.columns.3.asFloat3() + (transform.columns.0.asFloat3() * avgViewTransformXYZ.x) + (transform.columns.1.asFloat3() * avgViewTransformXYZ.y) + (transform.columns.2.asFloat3() * avgViewTransformXYZ.z))
         lastHeadPose = AlvrPose(simd_quaternion(transformLastRefetched), transformLastRefetched.columns.3.asFloat3() + (transformLastRefetched.columns.0.asFloat3() * avgViewTransformXYZ.x) + (transformLastRefetched.columns.1.asFloat3() * avgViewTransformXYZ.y) + (transformLastRefetched.columns.2.asFloat3() * avgViewTransformXYZ.z))
         if let p = lastHeadPose {
