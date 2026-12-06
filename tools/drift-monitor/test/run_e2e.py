@@ -153,6 +153,19 @@ class Calibrator(threading.Thread):
                          "auto_correct": True, "lock": {"enabled": True, "events": self.lock_events},
                          "last_correction": self.last}
             elif message.get("type") == "correct":
+                # The fork's checks (JB-LOCK.md), with the monitor's shortened interval.
+                errors = []
+                if np.linalg.norm(message["translation"]) > 0.05:
+                    errors.append("translation over 5 cm")
+                if np.degrees(2 * np.arccos(min(1.0, abs(message["rotation"][0])))) > 3.0:
+                    errors.append("rotation over 3 degrees")
+                if self.last and time.time() - self.last["at"] < 10:
+                    errors.append("too soon after the last correction")
+                if errors:
+                    reply = {"v": 1, "type": "correct", "id": message["id"], "accepted": False,
+                             "error": "; ".join(errors)}
+                    self.socket.sendto(json.dumps(reply).encode(), sender)
+                    continue
                 delta = np.eye(4)
                 delta[:3, :3] = de.quat_to_matrix(message["rotation"])
                 delta[:3, 3] = message["translation"]

@@ -610,17 +610,33 @@ def agree(estimates: list[Estimate], params: Params) -> bool:
 
 def correction(estimate: Estimate, params: Params) -> tuple[list, list, float, float]:
     """The correction to send: the fitted C scaled by the gain and capped, as (rotation [qw, qx, qy, qz],
-    translation [x, y, z], centroid shift in cm, yaw in degrees). Caps apply to the shift at the controllers'
-    centroid, not at the universe origin, which may be meters away."""
+    translation [x, y, z], centroid shift in cm, yaw in degrees). The caps hold for the shift at the controllers and
+    for the translation as sent, which also carries the yaw's lever arm from the universe origin and is what Space
+    Calibrator checks; a correction past them is scaled down as a whole and finished in later rounds."""
     centroid = estimate.centroid
-    shift = (rotation_y(estimate.correction_yaw) @ centroid + estimate.correction_translation - centroid) * params.gain
-    theta = estimate.correction_yaw * params.gain
-    limit = params.max_correction_cm / 100
-    if np.linalg.norm(shift) > limit:
-        shift *= limit / np.linalg.norm(shift)
-    limit = math.radians(params.max_correction_deg)
-    theta = max(-limit, min(limit, theta))
-    translation = centroid + shift - rotation_y(theta) @ centroid
+    full_shift = (rotation_y(estimate.correction_yaw) @ centroid + estimate.correction_translation - centroid)
+    full_theta = estimate.correction_yaw
+    # Just inside the caps, so rounding the sent values can't push them over.
+    max_translation = params.max_correction_cm / 100 - 1e-5
+    max_theta = math.radians(params.max_correction_deg) - 1e-6
+
+    def scaled(s: float):
+        theta = full_theta * s
+        shift = full_shift * s
+        return theta, shift, centroid + shift - rotation_y(theta) @ centroid
+
+    scale = params.gain
+    if np.linalg.norm(full_shift) * scale > max_translation:
+        scale = max_translation / np.linalg.norm(full_shift)
+    if abs(full_theta) * scale > max_theta:
+        scale = max_theta / abs(full_theta)
+    if np.linalg.norm(scaled(scale)[2]) > max_translation:
+        low, high = 0.0, scale
+        for _ in range(50):
+            middle = (low + high) / 2
+            low, high = (middle, high) if np.linalg.norm(scaled(middle)[2]) <= max_translation else (low, middle)
+        scale = low
+    theta, shift, translation = scaled(scale)
     rotation = [math.cos(theta / 2), 0.0, math.sin(theta / 2), 0.0]
     return ([round(v, 9) for v in rotation], [round(float(v), 6) for v in translation],
             float(np.linalg.norm(shift)) * 100, math.degrees(theta))
