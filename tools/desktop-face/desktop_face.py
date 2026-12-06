@@ -72,12 +72,15 @@ EYE_CLOSURES = ["eyeClosureLeft", "eyeClosureRight"]
 DEFAULT_TUNING = {
     # Output = clamp((raw - neutral) / (1 - neutral) * gain). MediaPipe rarely drives blinks past ~0.8.
     "gain": {"eyeBlinkLeft": 1.25, "eyeBlinkRight": 1.25},
-    # One Euro filter per group: min_cutoff (Hz) sets steady-state smoothing, beta how fast it opens up on motion.
+    # One Euro filter per group: min_cutoff (Hz) sets steady-state smoothing, beta how fast it opens up on motion,
+    # d_cutoff (Hz, default 1) how quickly the speed estimate behind beta follows.
     "smoothing": {
         "eyelids": {"min_cutoff": 4.0, "beta": 0.5},
         "gaze": {"min_cutoff": 2.0, "beta": 0.3},
         "brows": {"min_cutoff": 1.5, "beta": 0.1},
-        "mouth": {"min_cutoff": 2.5, "beta": 0.2},
+        # MediaPipe's mouth values on a Persona jitter only ~0.003 per frame, while speech moves the jaw at 3-7 Hz:
+        # 2.5 Hz smoothing kept 58% of that movement a frame late, this keeps ~89% with no added delay.
+        "mouth": {"min_cutoff": 10.0, "beta": 2.0, "d_cutoff": 5.0},
     },
     # Gaze angle at a blendshape value of 1.0.
     "gaze_max_deg": {"horizontal": 30.0, "vertical": 25.0},
