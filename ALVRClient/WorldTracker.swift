@@ -3174,6 +3174,8 @@ class WorldTracker {
         var localIsUsingHandTrackingLeft = isUsingHandTrackingLeft
         var localIsUsingHandTrackingRight = isUsingHandTrackingRight
         objc_sync_exit(controllerLock)
+        let wasUsingHandTrackingLeft = localIsUsingHandTrackingLeft
+        let wasUsingHandTrackingRight = localIsUsingHandTrackingRight
         
         var validClickTogether = false
         var leftMag: Float = 0.0
@@ -3337,6 +3339,15 @@ class WorldTracker {
             localIsUsingHandTrackingRight = false
         }
         
+        // When the distance switch takes a hand off its controller, give the hand its skeleton back now instead of
+        // when the button-press hysteresis runs out (~5 s after the last press while the controller was held).
+        if localIsUsingHandTrackingLeft && !wasUsingHandTrackingLeft {
+            leftSkeletonDisableHysteresis = 0.0
+        }
+        if localIsUsingHandTrackingRight && !wasUsingHandTrackingRight {
+            rightSkeletonDisableHysteresis = 0.0
+        }
+
         objc_sync_enter(controllerLock)
         isUsingHandTrackingLeft = localIsUsingHandTrackingLeft
         isUsingHandTrackingRight = localIsUsingHandTrackingRight
