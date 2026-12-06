@@ -13,9 +13,10 @@ the two don't fight over the module.
 
 The neutral face is calibrated from the first ~2 s of tracking and saved to calibration.json; hold a relaxed face
 when the tracker starts. After that, each shape's rest and peak are learned while tracking and saved to
-autorange.json, so expressions reach full strength without hand-set gains. Frames where the face is upside down or
-turned far from the camera hold the last expression instead (tuning["hold"]), and which eye is closing comes from the
-eyelid gaps (tuning["wink"]). Console keys: c = recalibrate, q = quit.
+autorange.json, so expressions reach full strength without hand-set gains. Frames are turned so the face is upright
+however the head is tilted (tuning["upright"]); frames where the face is turned far from the camera hold the last
+expression instead (tuning["hold"]), and which eye is closing comes from the eyelid gaps (tuning["wink"]). Console
+keys: c = recalibrate, q = quit.
 GET /state.json and POST /recalibrate on the status port (9962) do the same remotely.
 """
 
@@ -46,6 +47,7 @@ HERE = Path(__file__).resolve().parent
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
 HEADSET_PORT = 9960
 VRCFT_ADDRESS = ("127.0.0.1", 0xA1F7)
+BLANK = np.zeros((64, 64, 3), np.uint8)
 
 # Order of the "FacePico" block in VRCFT-ALVR (PicoFaceTracking.cs). The module reads 72 floats: these 52 plus 20
 # visemes, which are sent as zeros.
@@ -116,11 +118,16 @@ DEFAULT_TUNING = {
     # x -> ((x - deadzone) / (1 - deadzone)) ** gamma lifts small openings (0.2 -> 0.36, 0.45 -> 0.61) and keeps 0
     # and 1; the deadzone keeps a resting mouth shut.
     "curve": {"jawOpen": {"deadzone": 0.02, "gamma": 0.6}},
-    # MediaPipe misfits a face that is rotated in the image (the head-locked camera swings under the face when looking
-    # steeply down, and the Persona comes out upside down; MediaPipe then reports a ~50 degree tilt) or turned far
-    # from the camera, and reports random shapes. Those frames hold the last expression, relax to neutral after
-    # freeze_seconds, and are kept out of calibration. Readable frames stay within ~20 degrees of tilt. The hold lasts
-    # settle_seconds past the last unreadable frame: after a misfit, MediaPipe's tracking misreads ~4 more frames.
+    # The Persona camera stays level with gravity, so tilting the head rotates the face in the image (and looking
+    # steeply down turns it upside down), and MediaPipe misfits a face rotated much past ~30 degrees. Each frame is
+    # turned by the face's roll from the last frame, once that's past min_deg, so MediaPipe sees it upright. After
+    # reacquire_after frames without a face, the turn tries one reacquire_deg roll per frame.
+    "upright": {"enabled": True, "min_deg": 8.0, "reacquire_after": 6,
+                "reacquire_deg": [0.0, 90.0, -90.0, 180.0, 45.0, -45.0, 135.0, -135.0]},
+    # Frames MediaPipe still misfits hold the last expression, relax to neutral after freeze_seconds, and are kept out
+    # of calibration: a face still tilted after the upright turn (a roll faster than it can follow) or turned far
+    # from the camera. The hold lasts settle_seconds past the last unreadable frame: after a misfit, MediaPipe's
+    # tracking misreads ~4 more frames.
     "hold": {"max_tilt_deg": 30.0, "max_yaw_deg": 45.0, "max_pitch_deg": 45.0, "freeze_seconds": 3.0,
              "settle_seconds": 0.3},
     # MediaPipe's blink pair bleeds a wink into the open eye (a Persona's clean right wink reads 0.3 / 0.5), while
@@ -392,6 +399,21 @@ def head_pose(result, width: int, height: int) -> dict[str, float]:
     return pose
 
 
+def rotate_image(image: np.ndarray, degrees: float) -> np.ndarray:
+    """Counterclockwise as seen (cv2's convention), centered on a square as wide as the image's diagonal, so every
+    angle keeps every pixel and the face's position doesn't jump when the turn starts or stops."""
+    height, width = image.shape[:2]
+    side = int(math.ceil(math.hypot(width, height)))
+    matrix = cv2.getRotationMatrix2D((width / 2, height / 2), degrees, 1.0)
+    matrix[0, 2] += (side - width) / 2
+    matrix[1, 2] += (side - height) / 2
+    return cv2.warpAffine(image, matrix, (side, side), flags=cv2.INTER_LINEAR)
+
+
+def wrap_degrees(angle: float) -> float:
+    return (angle + 180.0) % 360.0 - 180.0
+
+
 def eye_closures(landmarks, width: int, height: int) -> dict[str, float]:
     """Per-eye closure from the eyelid gap relative to the eye's width (that ratio is ~0.29 open, ~0.02 shut)."""
     def point(index: int) -> np.ndarray:
@@ -444,6 +466,11 @@ class Tracker:
         self.held: str | None = None
         self.held_since: float | None = None
         self.settle_until = 0.0
+        # The face's tilt in the camera image (head_pose's convention), the last one that came out upright, and frames
+        # in a row without a readable face.
+        self.roll = self.upright_roll = 0.0
+        self.missed = 0
+        self.reset_tracking = False
         self.frame = None
         self.landmarks = None
         self.face_since: float | None = None
@@ -457,14 +484,24 @@ class Tracker:
             return False
         if self.unmirror:
             frame = cv2.flip(frame, 1)
+        turn = self.upright_turn()
+        if self.tuning["upright"]["enabled"]:
+            frame = rotate_image(frame, turn)
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         self.frame = frame
         # VIDEO mode rejects timestamps that don't strictly increase.
         timestamp_ms = max(int((time.monotonic() - self.start) * 1000), self.last_timestamp_ms + 1)
+        if self.reset_tracking:
+            # A frame without a face drops MediaPipe's tracking, so the next one starts from face detection instead of
+            # refitting the last landmarks.
+            self.landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=BLANK), timestamp_ms)
+            timestamp_ms += 1
+            self.reset_tracking = False
         self.last_timestamp_ms = timestamp_ms
         result = self.landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), timestamp_ms)
         now = time.time()
         if not result.face_blendshapes:
+            self.missed += 1
             self.landmarks = None
             self.face_since = None
             self.held = self.held_since = None
@@ -480,7 +517,19 @@ class Tracker:
         if self.face_since is None:
             self.face_since = now
         self.pose = head_pose(result, rgb.shape[1], rgb.shape[0])
+        # Turning the image by `turn` adds `turn` to the face's tilt in it.
+        self.roll = wrap_degrees(self.pose["tilt"] - turn)
+        self.pose["roll"] = round(self.roll, 1)
         self.held = self.unreadable(self.pose)
+        if self.tuning["upright"]["enabled"] and self.held:
+            # Still tilted after the turn (a roll faster than it followed) or seemingly turned away: usually a misfit
+            # of a face that flipped over, whose tilt is wrong too. The next frame tries that tilt from a fresh
+            # detection, and after reacquire_after frames the reacquire guesses take over.
+            self.missed += 1
+            self.reset_tracking = True
+        else:
+            self.missed = 0
+            self.upright_roll = self.roll
         if self.held:
             self.settle_until = now + self.tuning["hold"]["settle_seconds"]
         elif now < self.settle_until:
@@ -505,6 +554,18 @@ class Tracker:
 
         self.output_shapes(now)
         return True
+
+    def upright_turn(self) -> float:
+        """Degrees to turn the next frame (counterclockwise as seen) so the face in it is upright."""
+        upright = self.tuning["upright"]
+        if not upright["enabled"]:
+            return 0.0
+        if self.missed > upright["reacquire_after"]:
+            # Upside down from the last upright face first: looking steeply down flips the image all at once.
+            guesses = [self.upright_roll + 180.0] + upright["reacquire_deg"]
+            self.reset_tracking = True
+            return -guesses[(self.missed - upright["reacquire_after"] - 1) % len(guesses)]
+        return -self.roll if abs(self.roll) >= upright["min_deg"] else 0.0
 
     def unreadable(self, pose: dict[str, float]) -> str | None:
         limits = self.tuning["hold"]
