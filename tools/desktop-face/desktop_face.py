@@ -89,8 +89,8 @@ DEFAULT_TUNING = {
     # Gaze angle at a blendshape value of 1.0.
     "gaze_max_deg": {"horizontal": 30.0, "vertical": 25.0},
     # Per-avatar gaze gains for avatars whose eyes move too little, in avatar_gaze.json next to this script
-    # ({"avtr_...": {"horizontal": 1.5, "up": 2.5, "down": 1.3}}, set with POST /avatar-gaze). Other avatars get the
-    # angles above unchanged. Gained angles are capped at max_deg.
+    # ({"avtr_...": {"horizontal": 1.5, "up": 2.5, "down": 1.3, "lock_deg": 60}}, set with POST /avatar-gaze; see
+    # AvatarGaze for the hard-look curve). Other avatars get the angles above unchanged. Results are capped at max_deg.
     "avatar_gaze": {"enabled": True, "max_deg": 60.0},
     "calibration_seconds": 2.0,
     # Learned per-person ranges (AutoRange). "gain" above only applies to shapes without a learned range yet.
@@ -437,7 +437,11 @@ class AvatarGaze:
     and "Loading Avatar Data:avtr_..." only for the local player's avatar), and the gaze gains saved for it."""
 
     PATTERN = re.compile(rb"(?:Saving|Loading) Avatar Data:(avtr_[0-9a-f-]{36})")
-    NEUTRAL = {"horizontal": 1.0, "up": 1.0, "down": 1.0}
+    # lock_deg > 0 bends the horizontal response into a curve that keeps "horizontal" as its slope near the center
+    # and reaches lock_deg at a hard look to the side (an eye-look reading of lock_at).
+    NEUTRAL = {"horizontal": 1.0, "up": 1.0, "down": 1.0, "lock_deg": 0.0, "lock_at": 0.9}
+    LIMITS = {"horizontal": (0.2, 4.0), "up": (0.2, 4.0), "down": (0.2, 4.0), "lock_deg": (0.0, 90.0),
+              "lock_at": (0.3, 1.0)}
 
     def __init__(self, log_dir: Path, profiles_path: Path):
         self.log_dir, self.profiles_path = log_dir, profiles_path
@@ -671,14 +675,23 @@ class Tracker:
         gains = self.avatar_gaze.gains() if self.avatar_gaze else AvatarGaze.NEUTRAL
         cap = math.radians(self.tuning["avatar_gaze"]["max_deg"])
 
-        def gained(yaw: float, pitch: float) -> list[float]:
-            yaw *= gains["horizontal"]
-            pitch *= gains["up"] if pitch > 0 else gains["down"]
-            return gaze_quaternion(min(max(yaw, -cap), cap), min(max(pitch, -cap), cap))
+        def side(look: float) -> float:
+            """Yaw for an eye-look reading (In - Out, -1..1): linear, or a cubic a*t + b*t^3 in t = look / lock_at
+            whose slope at the center matches the linear gain and which reaches lock_deg at t = 1."""
+            linear = look * horizontal * gains["horizontal"]
+            slope = horizontal * gains["horizontal"] * gains["lock_at"]
+            lock = math.radians(gains["lock_deg"])
+            if lock <= slope:
+                return linear
+            t = abs(look) / gains["lock_at"]
+            return math.copysign(slope * t + (lock - slope) * t ** 3, look)
 
-        left = gained((o["eyeLookInLeft"] - o["eyeLookOutLeft"]) * horizontal,
-                      (o["eyeLookUpLeft"] - o["eyeLookDownLeft"]) * vertical)
-        right = gained((o["eyeLookOutRight"] - o["eyeLookInRight"]) * horizontal,
+        def gained(look_side: float, pitch: float) -> list[float]:
+            pitch *= gains["up"] if pitch > 0 else gains["down"]
+            return gaze_quaternion(min(max(side(look_side), -cap), cap), min(max(pitch, -cap), cap))
+
+        left = gained(o["eyeLookInLeft"] - o["eyeLookOutLeft"], (o["eyeLookUpLeft"] - o["eyeLookDownLeft"]) * vertical)
+        right = gained(o["eyeLookOutRight"] - o["eyeLookInRight"],
                        (o["eyeLookUpRight"] - o["eyeLookDownRight"]) * vertical)
         return left, right
 
@@ -722,11 +735,12 @@ def serve_status(status: Status, port: int):
                 status.recalibrate_requested = True
                 self._send(200, b"recalibration requested\n", "text/plain")
             elif route == "/avatar-gaze" and status.avatar_gaze:
-                # ?horizontal=1.5&up=2.5&down=1.3[&avatar=avtr_...]; the current avatar by default.
+                # ?horizontal=1.5&up=2.5&down=1.3&lock_deg=60[&avatar=avtr_...]; the current avatar by default.
                 params = urllib.parse.parse_qs(query)
                 avatar = params.get("avatar", [status.avatar_gaze.avatar])[0]
                 try:
-                    gains = {k: min(max(float(params[k][0]), 0.2), 4.0) for k in AvatarGaze.NEUTRAL if k in params}
+                    gains = {k: min(max(float(params[k][0]), low), high)
+                             for k, (low, high) in AvatarGaze.LIMITS.items() if k in params}
                 except ValueError:
                     gains = None
                 if not avatar or gains is None:
