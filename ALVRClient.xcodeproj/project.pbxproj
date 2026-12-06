@@ -23,6 +23,7 @@
 		C5E5903E2B6379EE00328ED6 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C5E5903D2B6379EE00328ED6 /* Assets.xcassets */; };
 		D61E6FE02B71CE080076031A /* VideoHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = D61E6FDF2B71CE080076031A /* VideoHandler.swift */; };
 		D68FA8092B742F6F0052B7FF /* FFR.swift in Sources */ = {isa = PBXBuildFile; fileRef = D68FA8082B742F6F0052B7FF /* FFR.swift */; };
+		D7A9C0DE00000000000000B1 /* HandPoseServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7A9C0DE00000000000000B0 /* HandPoseServer.swift */; };
 		E702FBDC2B899B8700EE75D0 /* GlobalSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = E702FBDB2B899B8300EE75D0 /* GlobalSettings.swift */; };
 		E70C9AEA2C9377F50035B4F9 /* Codable.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70C9AE92C9377F20035B4F9 /* Codable.swift */; };
 		E71352CE2DF784C60079F12B /* GCController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E71352CD2DF784BF0079F12B /* GCController.swift */; };
@@ -120,6 +121,7 @@
 		D68FA8042B73D5DD0052B7FF /* ALVRClient.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = ALVRClient.xcconfig; sourceTree = "<group>"; };
 		D68FA8052B73D6260052B7FF /* Override.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Override.xcconfig; sourceTree = "<group>"; };
 		D68FA8082B742F6F0052B7FF /* FFR.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FFR.swift; sourceTree = "<group>"; };
+		D7A9C0DE00000000000000B0 /* HandPoseServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HandPoseServer.swift; sourceTree = "<group>"; };
 		E702FBDB2B899B8300EE75D0 /* GlobalSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalSettings.swift; sourceTree = "<group>"; };
 		E70C9AE92C9377F20035B4F9 /* Codable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Codable.swift; sourceTree = "<group>"; };
 		E71352CD2DF784BF0079F12B /* GCController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GCController.swift; sourceTree = "<group>"; };
@@ -239,6 +241,7 @@
 				8E458AB22B7E05FB0019FC73 /* EventHandler.swift */,
 				E77FDE572EC5D97F00B0ED4F /* CameraView.swift */,
 				FACE0CA97E5E00000000A001 /* FaceCaptureServer.swift */,
+				D7A9C0DE00000000000000B0 /* HandPoseServer.swift */,
 				D68FA8082B742F6F0052B7FF /* FFR.swift */,
 				E702FBDB2B899B8300EE75D0 /* GlobalSettings.swift */,
 				0FDF7F3AB0664D5089D91DE3 /* PerformanceTracker.swift */,
@@ -447,6 +450,7 @@
 				8E1241032B7CC0E1005B75F2 /* EntryControls.swift in Sources */,
 				E77FDE582EC5D98200B0ED4F /* CameraView.swift in Sources */,
 				FACE0CA97E5E00000000A002 /* FaceCaptureServer.swift in Sources */,
+				D7A9C0DE00000000000000B1 /* HandPoseServer.swift in Sources */,
 				D68FA8092B742F6F0052B7FF /* FFR.swift in Sources */,
 				9ED257172B8062A2008DC22F /* Settings.swift in Sources */,
 				AA00C0FE0000000000000001 /* ChromaKey.swift in Sources */,

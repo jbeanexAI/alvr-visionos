@@ -315,6 +315,21 @@ struct Entry: View {
                                 .font(.system(size: 10))
                         }
                         .toggleStyle(.switch)
+
+                        Toggle(isOn: $gStore.settings.handPoseStream) {
+                            Text("Hand Pose Stream for the Controller Drift Monitor")
+                            Text("*Serves head-relative wrist and palm poses (about 30 per second) on the local network, port \(String(HandPoseServer.port)), so a PC tool can check that Lighthouse controllers stay aligned with the headset. Read-only: hands are not sent to SteamVR because of it. Uses a little CPU and battery while a PC is connected.")
+                                .font(.system(size: 10))
+                        }
+                        .toggleStyle(.switch)
+                        .onChange(of: gStore.settings.handPoseStream) {
+                            if gStore.settings.handPoseStream {
+                                HandPoseServer.shared.start()
+                            } else {
+                                HandPoseServer.shared.stop()
+                            }
+                            saveAction()
+                        }
                         
                         Toggle(isOn: $gStore.settings.enableProgressive) {
                             Text("Enable progressive mode (use Digital Crown)")
