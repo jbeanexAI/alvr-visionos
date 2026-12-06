@@ -106,6 +106,10 @@ DEFAULT_TUNING = {
     },
     # target <- weight * source, applied after scaling: MediaPipe reads a Persona's frown mostly as a chin raise.
     "blend": {"mouthFrownLeft": {"mouthShrugLower": 0.8}, "mouthFrownRight": {"mouthShrugLower": 0.8}},
+    # Speech opens the jaw only ~0.2-0.45 of a wide-open mouth, which barely parts many avatars' lips. After scaling,
+    # x -> ((x - deadzone) / (1 - deadzone)) ** gamma lifts small openings (0.2 -> 0.36, 0.45 -> 0.61) and keeps 0
+    # and 1; the deadzone keeps a resting mouth shut.
+    "curve": {"jawOpen": {"deadzone": 0.02, "gamma": 0.6}},
     # MediaPipe misfits a face that is rotated in the image (the head-locked camera swings under the face when looking
     # steeply down, and the Persona comes out upside down; MediaPipe then reports a ~50 degree tilt) or turned far
     # from the camera, and reports random shapes. Those frames hold the last expression, relax to neutral after
@@ -513,6 +517,9 @@ class Tracker:
             scaled[name] = self.auto.apply(name, raw, gain, value) if self.auto else value
         for target, sources in self.tuning["blend"].items():
             scaled[target] = max([scaled[target]] + [w * scaled[s] for s, w in sources.items()])
+        for name, curve in self.tuning["curve"].items():
+            opening = max(scaled[name] - curve["deadzone"], 0.0) / (1.0 - curve["deadzone"])
+            scaled[name] = opening ** curve["gamma"]
         wink = self.tuning["wink"]
         if wink["enabled"] and EYE_CLOSURES[0] in self.raw:
             fade = (wink["full_yaw_deg"] + wink["fade_deg"] - abs(self.pose.get("yaw", 0.0))) / wink["fade_deg"]
