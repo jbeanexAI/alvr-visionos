@@ -3796,13 +3796,21 @@ class WorldTracker {
         print("Sending fake tracking...")
     }
     
+    /// Angular velocity from q1 to q2 in world axes, along the shorter of the two equivalent rotations. ALVR's
+    /// DeviceMotion::predict applies it as from_scaled_axis(w * t) * orientation, so a head-local velocity would be
+    /// extrapolated about the wrong axis whenever the head isn't facing SteamVR's forward (a nod turns into a roll).
     func angularVelocityBetweenQuats(_ q1: AlvrQuat, _ q2: AlvrQuat, _ dt: Float) -> (Float, Float, Float) {
-        let r = (2.0 / dt)
-        return (
-            (q1.w*q2.x - q1.x*q2.w - q1.y*q2.z + q1.z*q2.y) * r,
-            (q1.w*q2.y + q1.x*q2.z - q1.y*q2.w - q1.z*q2.x) * r,
-            (q1.w*q2.z - q1.x*q2.y + q1.y*q2.x - q1.z*q2.w) * r
-            )
+        let from = simd_quatf(ix: q1.x, iy: q1.y, iz: q1.z, r: q1.w)
+        var delta = simd_quatf(ix: q2.x, iy: q2.y, iz: q2.z, r: q2.w) * from.inverse
+        if delta.real < 0 {
+            delta = simd_quatf(vector: -delta.vector)
+        }
+        let angle = delta.angle
+        guard angle > 1e-6, dt > 0 else {
+            return (0, 0, 0)
+        }
+        let w = delta.axis * (angle / dt)
+        return (w.x, w.y, w.z)
     }
     
     // The poses we get back from the ALVR runtime are in SteamVR coordinate space,
