@@ -8,3 +8,7 @@ face-capture/agent-token.txt
 face-capture/sessions/
 pose-capture/recordings/
 pose-capture/pose_recorder.log
+drift-monitor/baseline.json
+drift-monitor/drift_monitor_state.json
+drift-monitor/drift.csv
+drift-monitor/drift_monitor.log
