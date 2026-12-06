@@ -207,8 +207,7 @@ struct ALVRClientApp: App {
         }
         .windowStyle(.plain)
         .windowResizability(.contentSize)
-        .restorationBehavior(.disabled)
-        .defaultLaunchBehavior(.suppressed)
+        .streamCompanionWindowForVisionOS26()
 
         // Offline test space: the real Metal renderer, entered with no streamer
         // connected, which is the state that already draws the room wireframe.

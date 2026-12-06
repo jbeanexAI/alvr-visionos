@@ -1168,8 +1168,8 @@ class WorldTracker {
             
             var rotationCorrection = simd_quatf(.Rotation(eulerAngles: .init(x: Angle2D(degrees: 0.0), y: Angle2D(degrees: 0.0), z: Angle2D(degrees: 0.0), order: .xyz)))
             var positionCorrection = simd_float3()
-            var isPsvr = predictedAnchor?.accessory.name.contains("PlayStation VR") ?? false
-            var isStylusProbably = !(predictedAnchor?.accessory.locations.contains(.grip) ?? false)
+            var isPsvr = predictedAnchor.accessory.name.contains("PlayStation VR")
+            var isStylusProbably = !predictedAnchor.accessory.locations.contains(.grip)
             if isPsvr {
                 // The 5.037 originates from the SteamVR PSVR2 controller model JSON
                 rotationCorrection = simd_quatf(.Rotation(eulerAngles: .init(x: Angle2D(degrees: 5.037), y: Angle2D(degrees: 0.0), z: Angle2D(degrees: 0.0), order: .xyz)))
