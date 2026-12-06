@@ -19,5 +19,11 @@ ALVR_BUNDLE_ID = alvr.client
 ALVR_DISPLAY_NAME = ALVR
 PRODUCT_BUNDLE_IDENTIFIER = $(ALVR_BUNDLE_ID)
 
+// Free (personal) teams can't sign the Low-Latency Streaming entitlement; for those, set
+//   ALVR_APP_ENTITLEMENTS = ALVRClient/ALVRClient-PersonalTeam.entitlements
+// in Override.xcconfig. That copy only drops low-latency-streaming (AWDL interruptions return).
+ALVR_APP_ENTITLEMENTS = ALVRClient/ALVRClient.entitlements
+CODE_SIGN_ENTITLEMENTS = $(ALVR_APP_ENTITLEMENTS)
+
 #include? "AppStore.xcconfig"
 #include? "Override.xcconfig"
