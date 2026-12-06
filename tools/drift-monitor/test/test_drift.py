@@ -315,6 +315,16 @@ class MonitorTests(unittest.TestCase):
         self.assertIs(sim.monitor.learning, None)
         self.assertNotEqual(sim.monitor.baseline["learned_at"], first)
 
+    def test_other_controller_than_in_the_baseline_is_rejected(self):
+        sim = Sim(Scenario(seed=14))
+        sim.learn()
+        self.assertEqual(sim.monitor.baseline["controllers"], {"left": "LHR-L", "right": "LHR-R"})
+        sim.monitor.set_steamvr(True, {"left": {"serial": "LHR-L"}, "right": {"serial": "LHR-SPARE"}})
+        sim.run(70)
+        last = sim.estimates[-1]
+        self.assertFalse(last.passed)
+        self.assertTrue(any(r.startswith("controller changed since the baseline: right") for r in last.reasons))
+
     def test_status_is_json(self):
         sim = Sim(Scenario(seed=13))
         sim.learn()
