@@ -79,6 +79,9 @@ DEFAULT_TUNING = {
         "sample_hz": 10.0,
         "rest_seconds": 120.0,
         "rest_percentile": 45.0,
+        # The learned rest never rises more than this above the calibrated neutral, so a held expression (eyes shut
+        # while sleeping, a long smile) doesn't become the new rest and fade out.
+        "max_rest_rise": 0.15,
         "peak_seconds": 600.0,
         # The peak is the sample at this top fraction, so single-frame glitches don't set it.
         "peak_top_fraction": 0.002,
@@ -269,8 +272,9 @@ class AutoRange:
     center); the peak is a near-maximum that is saved between sessions and only relaxes slowly, so expressions made
     rarely stay calibrated."""
 
-    def __init__(self, names: list[str], config: dict, saved: dict):
+    def __init__(self, names: list[str], config: dict, saved: dict, neutral: dict[str, float]):
         self.names, self.config = names, config
+        self.neutral = dict(neutral)
         self.period = 1.0 / config["sample_hz"]
         self.capacity = int(config["peak_seconds"] * config["sample_hz"])
         self.rest_count = int(config["rest_seconds"] * config["sample_hz"])
@@ -306,7 +310,10 @@ class AutoRange:
         peaks = np.partition(window, len(window) - k, axis=0)[len(window) - k]
         relax = 1.0 - math.exp(-elapsed / self.config["peak_decay_seconds"])
         for i, name in enumerate(self.names):
-            self.rest[name] = float(centers[i] if shape_group(name) == "gaze" else rests[i])
+            rest = float(centers[i] if shape_group(name) == "gaze" else rests[i])
+            if name in self.neutral:
+                rest = min(rest, self.neutral[name] + self.config["max_rest_rise"])
+            self.rest[name] = rest
             old, new = self.peak.get(name), float(peaks[i])
             self.peak[name] = new if old is None or new >= old else old + (new - old) * relax
 
@@ -322,6 +329,7 @@ class AutoRange:
 
     def reset_rest(self, neutral: dict[str, float]):
         """After a manual recalibration, start from the new neutral and drop the frames that would pull it back."""
+        self.neutral = dict(neutral)
         self.rest.update(neutral)
         self.filled = self.next_row = 0
 
@@ -360,7 +368,7 @@ class Tracker:
         self.auto = None
         if tuning["auto"]["enabled"]:
             saved = json.loads(self.auto_path.read_text()) if self.auto_path.exists() else {}
-            self.auto = AutoRange(PICO_ORDER, tuning["auto"], saved)
+            self.auto = AutoRange(PICO_ORDER, tuning["auto"], saved, self.calibration.neutral)
         self.last_auto_save = time.time()
         self.filters = {name: OneEuro(**tuning["smoothing"][shape_group(name)]) for name in PICO_ORDER}
         self.output = {name: 0.0 for name in PICO_ORDER}
