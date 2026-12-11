@@ -31,7 +31,7 @@ if (-not (Test-Path "$pythonDir\python.exe")) {
 if (-not (Test-Path $venvPython)) {
     & "$pythonDir\python.exe" -m venv (Join-Path $here "venv")
 }
-& $venvPython -m pip install --quiet --disable-pip-version-check "mediapipe==0.10.35" "zeroconf>=0.130"
+& $venvPython -m pip install --quiet --disable-pip-version-check "mediapipe==0.10.35" "zeroconf>=0.130" "sounddevice"
 if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 
 $model = Join-Path $here "face_landmarker.task"
@@ -57,5 +57,5 @@ if ($DesktopShortcut) {
     $shortcut.Save()
 }
 
-& $venvPython -c "import mediapipe, cv2, zeroconf; print('mediapipe', mediapipe.__version__, '| opencv', cv2.__version__)"
+& $venvPython -c "import mediapipe, cv2, zeroconf, sounddevice; print('mediapipe', mediapipe.__version__, '| opencv', cv2.__version__)"
 Write-Output "Desktop face tracker installed in $here"

@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["mediapipe==0.10.35", "numpy", "zeroconf>=0.130"]
+# dependencies = ["mediapipe==0.10.35", "numpy", "zeroconf>=0.130", "sounddevice"]
 # ///
 """Desktop face tracker for the ALVR visionOS client.
 
@@ -15,7 +15,8 @@ The neutral face is calibrated from the first ~2 s of tracking and saved to cali
 when the tracker starts. After that, each shape's rest and peak are learned while tracking and saved to
 autorange.json, so expressions reach full strength without hand-set gains. Frames are turned so the face is upright
 however the head is tilted (tuning["upright"]); frames where the face is turned far from the camera hold the last
-expression instead (tuning["hold"]), and which eye is closing comes from the eyelid gaps (tuning["wink"]). Console
+expression instead (tuning["hold"]), and which eye is closing comes from the eyelid gaps (tuning["wink"]). F and V,
+which the Persona's soft lower face never shows, are heard on the headset mic instead (tuning["voice"]). Console
 keys: c = recalibrate, q = quit.
 GET /state.json and POST /recalibrate on the status port (9962) do the same remotely.
 """
@@ -141,6 +142,16 @@ DEFAULT_TUNING = {
     # learned eyelid closure difference decides which eye closes. Full effect within full_yaw_deg, gone fade_deg
     # later: the far eye's lid gap is unreliable on a turned head.
     "wink": {"enabled": True, "gain": 2.0, "full_yaw_deg": 15.0, "fade_deg": 10.0},
+    # F and V heard on the headset mic (see VoiceFrication), since the Persona's lower face is too soft for the camera
+    # to show lip on teeth. Thresholds fit a voice recorded through ALVR's mic: held F scores ~0.35 flatness and ~0.3 of
+    # its 1-12 kHz energy above 8 kHz; S keeps ~0.9 in 4-8 kHz and SH ~0.9 in 2-3.5 kHz. A detection tucks the lower
+    # lip to lower_lip and lifts the upper one to upper_lip, then fades over release_ms; a jaw open past max_jaw (a
+    # vowel, which the camera shows later than the mic hears) is left alone. Speech F/V last ~80-200 ms, so hiss past
+    # max_ms (a breath, a laugh, a fan) is let go.
+    "voice": {"enabled": True, "device": "Line 1 (Virtual Audio Cable)", "hostapi": "Windows WASAPI",
+              "min_db": -70.0, "fric_db": -80.0, "flatness": 0.22, "top_share": 0.10, "s_share_max": 0.60,
+              "sh_share_max": 0.45, "min_frames": 3, "max_ms": 400.0, "release_ms": 80.0,
+              "lower_lip": 0.75, "upper_lip": 0.25, "max_jaw": 0.6},
 }
 
 
@@ -496,6 +507,102 @@ def gaze_quaternion(yaw_right: float, pitch_up: float) -> list[float]:
     return [cy * sx, sy * cx, -sy * sx, cy * cx]
 
 
+class VoiceFrication:
+    """F/V detector on the headset mic, as ALVR plays it into the Virtual Audio Cable (shared WASAPI, so VRChat keeps
+    listening): a quiet, flat hiss spread up to 12 kHz, unlike S (4-8 kHz) or SH (2-3.5 kHz). maintain() keeps the mic
+    open; take() returns the strongest detection since the last call, 0-1, so an F between two camera frames still
+    shows."""
+
+    RATE, WIN, HOP = 48000, 1200, 480  # 25 ms frames every 10 ms
+
+    def __init__(self, settings: dict):
+        self.settings = settings
+        self.window = np.hanning(self.WIN).astype(np.float32)
+        freqs = np.fft.rfftfreq(self.WIN, 1 / self.RATE)
+        self.mid = (freqs >= 1000) & (freqs < 12000)
+        self.top = (freqs >= 8000) & (freqs < 12000)
+        self.s_band = (freqs >= 4000) & (freqs < 8000)
+        self.sh_band = (freqs >= 2000) & (freqs < 3500)
+        self.samples = np.zeros(self.WIN, np.float32)
+        self.run = 0
+        self.envelope = self.peak = 0.0
+        self.detections = 0
+        self.stream = None
+        self.next_try = 0.0
+        self.error: str | None = None
+        self.lock = threading.Lock()
+
+    @property
+    def listening(self) -> bool:
+        return self.stream is not None and self.stream.active
+
+    def maintain(self):
+        """Opens the mic, or reopens it every 30 s while it's gone (a device that goes away stops the callbacks without
+        raising). Call from the main thread: with mediapipe loaded, PortAudio's WASAPI streams fail to start from any
+        other thread."""
+        if self.listening or time.time() < self.next_try:
+            return
+        self.next_try = time.time() + 30
+        try:
+            import sounddevice as sd
+            if self.stream is not None:
+                self.stream.close()
+                self.stream = None
+            device = next(i for i, d in enumerate(sd.query_devices())
+                          if d["max_input_channels"] > 0 and d["name"] == self.settings["device"]
+                          and sd.query_hostapis(d["hostapi"])["name"] == self.settings["hostapi"])
+            stream = sd.InputStream(device=device, channels=2, samplerate=self.RATE, dtype="float32",
+                                    blocksize=self.HOP, callback=lambda data, *_: self.feed(data[:, 0]))
+            stream.start()
+            self.stream, self.error = stream, None
+            print(f"Listening for F/V on {self.settings['device']}", flush=True)
+            return
+        except StopIteration:
+            error = f"no {self.settings['hostapi']} input named {self.settings['device']}"
+        except Exception as e:  # sounddevice missing, or the device can't be opened
+            error = repr(e)
+        if error != self.error:
+            print(f"F/V detection off: {error}; retrying every 30 s", flush=True)
+        self.error = error
+
+    def feed(self, mono: np.ndarray):
+        self.samples = np.concatenate([self.samples[len(mono):], mono])[-self.WIN:]
+        min_frames = self.settings["min_frames"]
+        max_frames = self.settings["max_ms"] / 1000 * self.RATE / len(mono)
+        self.run = self.run + 1 if self.frication(self.samples) else 0
+        if min_frames <= self.run <= max_frames:
+            if self.run == min_frames:
+                self.detections += 1
+            self.envelope = 1.0
+        else:
+            self.envelope *= math.exp(-len(mono) / self.RATE / (self.settings["release_ms"] / 1000))
+        with self.lock:
+            self.peak = max(self.peak, self.envelope)
+
+    def frication(self, frame: np.ndarray) -> bool:
+        s = self.settings
+        if 10 * math.log10(float(np.mean(frame ** 2)) + 1e-12) < s["min_db"]:
+            return False
+        spec = np.abs(np.fft.rfft(frame * self.window)) ** 2 + 1e-12
+        mid = spec[self.mid]
+        total = float(mid.sum())
+        if 10 * math.log10(total / self.WIN + 1e-20) < s["fric_db"]:
+            return False
+        flatness = math.exp(float(np.mean(np.log(mid)))) / float(np.mean(mid))
+        return (flatness >= s["flatness"] and spec[self.top].sum() / total >= s["top_share"]
+                and spec[self.s_band].sum() / total <= s["s_share_max"]
+                and spec[self.sh_band].sum() / total <= s["sh_share_max"])
+
+    def take(self) -> float:
+        with self.lock:
+            peak, self.peak = self.peak, self.envelope
+        return peak
+
+    def state(self) -> dict:
+        return {"listening": self.listening, "error": self.error, "level": round(self.envelope, 2),
+                "detections": self.detections}
+
+
 class Tracker:
     def __init__(self, args, tuning: dict):
         model = Path(args.model)
@@ -523,6 +630,7 @@ class Tracker:
             self.auto = AutoRange(PICO_ORDER + EYE_CLOSURES, tuning["auto"], saved, self.calibration.neutral)
         self.last_auto_save = time.time()
         self.avatar_gaze: AvatarGaze | None = None
+        self.voice: VoiceFrication | None = None
         self.filters = {name: OneEuro(**tuning["smoothing"][shape_group(name)]) for name in PICO_ORDER}
         self.output = {name: 0.0 for name in PICO_ORDER}
         self.raw: dict[str, float] = {}
@@ -643,6 +751,14 @@ class Tracker:
         scaled = self.scaled_shapes()
         for name in PICO_ORDER:
             self.output[name] = self.filters[name](scaled[name], now)
+        if self.voice:
+            # After smoothing, so a 100 ms F isn't smeared away.
+            heard = self.voice.take()
+            voice = self.tuning["voice"]
+            if heard > 0.0 and self.output["jawOpen"] <= voice["max_jaw"]:
+                self.output["mouthRollLower"] = max(self.output["mouthRollLower"], voice["lower_lip"] * heard)
+                for name in ("mouthUpperUpLeft", "mouthUpperUpRight"):
+                    self.output[name] = max(self.output[name], voice["upper_lip"] * heard)
 
     def scaled_shapes(self) -> dict[str, float]:
         gains, scaled = self.tuning["gain"], {}
@@ -830,6 +946,8 @@ def main():
     vrchat_logs = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "AppData" / "LocalLow" / "VRChat" / "VRChat"
     if tracker.tuning["avatar_gaze"]["enabled"] and vrchat_logs.is_dir():
         tracker.avatar_gaze = status.avatar_gaze = AvatarGaze(vrchat_logs, HERE / "avatar_gaze.json")
+    if tracker.tuning["voice"]["enabled"]:
+        tracker.voice = VoiceFrication(tracker.tuning["voice"])
     if args.status_port:
         serve_status(status, args.status_port)
     reader = FrameReader(args.headset, args.fps, args.maxw, args.quality)
@@ -841,6 +959,8 @@ def main():
     fps = 0.0
     try:
         while True:
+            if tracker.voice:
+                tracker.voice.maintain()
             key = read_key()
             if key == "q":
                 break
@@ -871,6 +991,7 @@ def main():
                     "gaze": dict(zip(("left", "right"), tracker.gaze())), "stream": reader.connected_to,
                     "avatar": ({"id": tracker.avatar_gaze.avatar, "gains": tracker.avatar_gaze.gains()}
                                if tracker.avatar_gaze else None),
+                    "voice": tracker.voice.state() if tracker.voice else None,
                 }
             if args.show and draw_preview(tracker, fps) == ord("q"):
                 break
