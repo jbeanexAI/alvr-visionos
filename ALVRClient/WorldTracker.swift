@@ -534,6 +534,9 @@ class WorldTracker {
         print("Reset playspace")
         // Reset playspace state
         self.worldTrackingAddedOriginAnchor = false
+        HandPoseServer.shared.recordOriginChange("playspace_reset", anchorID: nil, tracked: true,
+                                                 from: self.worldTrackingSteamVRTransform, to: matrix_identity_float4x4,
+                                                 head: nil)
         self.worldTrackingSteamVRTransform = matrix_identity_float4x4
         self.worldOriginAnchor = nil//WorldAnchor(originFromAnchorTransform: matrix_identity_float4x4)
         self.lastUpdatedTs = 0
@@ -749,6 +752,16 @@ class WorldTracker {
         }
     }
     
+    /// The device anchor now, for logging how far a SteamVR origin change moves the HMD.
+    func deviceTransformForOriginLog() -> simd_float4x4? {
+        guard let tracking = self.worldTracking,
+              let device = tracking.queryDeviceAnchor(atTimestamp: CACurrentMediaTime()),
+              device.trackingState == .tracked else {
+            return nil
+        }
+        return device.originFromAnchorTransform
+    }
+
     func anchorDistanceFromOrigin(anchor: WorldAnchor) -> Float {
         let pos = anchor.originFromAnchorTransform.columns.3
         return simd_distance(matrix_identity_float4x4.columns.3, pos)
@@ -765,6 +778,7 @@ class WorldTracker {
     func processWorldTrackingUpdates() async {
         for await update in worldTracking.anchorUpdates {
             let keepSteamVRCenter = await ALVRClientApp.gStore.settings.keepSteamVRCenter
+            var newOrigin = false
             print(update.event, update.anchor.id, update.anchor.description, update.timestamp)
             
             switch update.event {
@@ -776,6 +790,7 @@ class WorldTracker {
                     // If we randomly get an anchor added within 3.5m, consider that our origin
                     if anchorDistanceFromOrigin(anchor: update.anchor) < 3.5 && update.anchor.isTracked && (worldOriginAnchor == nil || anchorDistanceFromOrigin(anchor: update.anchor) <= anchorDistanceFromOrigin(anchor: worldOriginAnchor!)) {
                         print("Set new origin!")
+                        newOrigin = true
                         
                         // This has a (positive) minor side-effect: all redundant anchors within 3.5m will get cleaned up,
                         // though which anchor gets chosen will be arbitrary.
@@ -803,6 +818,9 @@ class WorldTracker {
                     // This seems to happen when headset is removed, or on app close.
                     if !update.anchor.isTracked {
                         print("Headset removed?")
+                        HandPoseServer.shared.recordOriginChange("untracked", anchorID: update.anchor.id, tracked: false,
+                                                                 from: self.worldTrackingSteamVRTransform,
+                                                                 to: self.worldTrackingSteamVRTransform, head: nil)
                         //EventHandler.shared.handleHeadsetRemoved()
                         //resetPlayspace()
                         continue
@@ -811,6 +829,9 @@ class WorldTracker {
                     print("recentering against", update.anchor.id, "... count", crownPressCount)
                     let anchorTransform = update.anchor.originFromAnchorTransform
                     if keepSteamVRCenter {
+                        HandPoseServer.shared.recordOriginChange(newOrigin ? "new_origin" : "update", anchorID: update.anchor.id,
+                                                                 tracked: true, from: self.worldTrackingSteamVRTransform,
+                                                                 to: anchorTransform, head: deviceTransformForOriginLog())
                         self.worldTrackingSteamVRTransform = anchorTransform
                     }
                     else {
@@ -841,6 +862,9 @@ class WorldTracker {
                     
                             self.worldOriginAnchor = WorldAnchor(originFromAnchorTransform: matrix_identity_float4x4)
                             self.worldTrackingAddedOriginAnchor = true
+                            HandPoseServer.shared.recordOriginChange("reset", anchorID: nil, tracked: true,
+                                                                     from: self.worldTrackingSteamVRTransform,
+                                                                     to: anchorTransform, head: deviceTransformForOriginLog())
                             self.worldTrackingSteamVRTransform = anchorTransform
 
                             do {
@@ -2696,6 +2720,10 @@ class WorldTracker {
         if (!self.worldTrackingAddedOriginAnchor && sentPoses > 300) || (!self.worldTrackingAddedOriginAnchor && !ALVRClientApp.gStore.settings.keepSteamVRCenter) {
             if self.worldOriginAnchor == nil && ALVRClientApp.gStore.settings.keepSteamVRCenter {
                 self.worldOriginAnchor = WorldAnchor(originFromAnchorTransform: matrix_identity_float4x4)
+                HandPoseServer.shared.recordOriginChange("initial", anchorID: nil, tracked: true,
+                                                         from: self.worldTrackingSteamVRTransform,
+                                                         to: matrix_identity_float4x4,
+                                                         head: deviceAnchor.originFromAnchorTransform)
                 self.worldTrackingSteamVRTransform = matrix_identity_float4x4
                 
                 Task {

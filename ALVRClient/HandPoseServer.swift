@@ -11,6 +11,13 @@
 //  GET  /hands.json    latest sample
 //  GET  /hands         JSON lines: a sample whenever a hand anchor updated, at most ?hz=30 (1-90) per second, and
 //                      the latest sample again after 1 s without updates so the client can tell the stream is alive
+//  GET  /anchors       changes to the transform that ties SteamVR's origin to visionOS's world (?since=SEQ for newer
+//                      ones only): {"count": N, "now": unix, "events": [{"seq", "t", "kind", "tracked", "anchor",
+//                      "origin": [x, y, z, qw, qx, qy, qz], "origin_yaw_deg", "origin_move_cm", "origin_turn_deg",
+//                      "head_shift_cm": [x, y, z], "head_turn_deg"}]}. kind is update (visionOS moved the origin anchor
+//                      and SteamVR followed), new_origin, reset (triple crown press), untracked, initial or
+//                      playspace_reset. head_shift_cm is how far the HMD jumped in SteamVR space, which Lighthouse
+//                      devices calibrated by Space Calibrator don't follow.
 //
 //  A sample (one line):
 //    {"v": 1, "seq": 12, "sent": 1765000000.051, "head_offset": [x, y, z],
@@ -61,6 +68,9 @@ final class HandPoseServer {
     private var sendTimes: [CFTimeInterval] = []
     private var sequence = 0
     private let startTime = CACurrentMediaTime()
+    private var originEvents: [[String: Any]] = []
+    private var originEventCount = 0
+    private static let maxOriginEvents = 500
 
     var isRunning: Bool {
         lock.lock()
@@ -123,6 +133,73 @@ final class HandPoseServer {
         lock.lock()
         headOffset = offset
         lock.unlock()
+    }
+
+    // MARK: - SteamVR origin changes
+
+    /// Records a change to the transform that ties SteamVR's origin to visionOS's world. `head` is the device anchor at
+    /// that moment, if tracked. Kept whether or not the server is running, so a client that connects later sees the
+    /// history. Updates that move the origin less than 1 mm and 0.05 degrees are dropped.
+    func recordOriginChange(_ kind: String, anchorID: UUID?, tracked: Bool, from old: simd_float4x4,
+                            to new: simd_float4x4, head: simd_float4x4?) {
+        let move = Double(simd_distance(old.columns.3, new.columns.3))
+        let turn = Self.angleDegrees(old, new)
+        if kind == "update" && move < 0.001 && turn < 0.05 {
+            return
+        }
+        var event: [String: Any] = [
+            "t": Date().timeIntervalSince1970,
+            "kind": kind,
+            "tracked": tracked,
+            "origin": Self.pose(new),
+            "origin_yaw_deg": Self.finite(Self.yawDegrees(new)),
+            "origin_move_cm": Self.finite(move * 100),
+            "origin_turn_deg": Self.finite(turn),
+        ]
+        if let anchorID {
+            event["anchor"] = String(anchorID.uuidString.prefix(8))
+        }
+        if let head {
+            let before = old.inverse * head
+            let after = new.inverse * head
+            let shift = (after.columns.3 - before.columns.3) * 100
+            event["head_shift_cm"] = [shift.x, shift.y, shift.z].map { Self.finite(Double($0)) }
+            event["head_turn_deg"] = Self.finite(Self.angleDegrees(before, after))
+        }
+        lock.lock()
+        originEventCount += 1
+        event["seq"] = originEventCount
+        originEvents.append(event)
+        if originEvents.count > Self.maxOriginEvents {
+            originEvents.removeFirst(originEvents.count - Self.maxOriginEvents)
+        }
+        lock.unlock()
+        print("SteamVR origin \(kind): moved \(move * 100) cm, turned \(turn) deg")
+    }
+
+    private func originLog(since: Int) -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        return [
+            "count": originEventCount,
+            "now": Date().timeIntervalSince1970,
+            "events": originEvents.filter { ($0["seq"] as? Int ?? 0) > since },
+        ]
+    }
+
+    private static func angleDegrees(_ a: simd_float4x4, _ b: simd_float4x4) -> Double {
+        let q = simd_quaternion(a).inverse * simd_quaternion(b)
+        return Double(2 * acos(min(1, abs(q.real)))) * 180 / .pi
+    }
+
+    /// Heading of the transform's forward (-Z) axis about +Y.
+    private static func yawDegrees(_ m: simd_float4x4) -> Double {
+        let forward = -m.columns.2
+        return Double(atan2(-forward.x, -forward.z)) * 180 / .pi
+    }
+
+    private static func finite(_ value: Double) -> Double {
+        value.isFinite ? (value * 1000).rounded() / 1000 : 0
     }
 
     // MARK: - Samples
@@ -261,10 +338,13 @@ final class HandPoseServer {
                 GET  /status
                 GET  /hands.json
                 GET  /hands       (?hz=30)
+                GET  /anchors     (?since=SEQ)
 
                 """)
         case ("GET", "/status"):
             respondJSON(connection, status())
+        case ("GET", "/anchors"):
+            respondJSON(connection, originLog(since: Int(query["since"] ?? "") ?? 0))
         case ("GET", "/hands.json"):
             let hands = latestHands()
             guard hands.left != nil || hands.right != nil, let line = sampleLine(hands) else {
@@ -302,6 +382,7 @@ final class HandPoseServer {
             "samples_sent": sentCount,
             "send_hz": sendRate,
             "hands": handAges,
+            "origin_changes": originEventCount,
             "app_version": "\(info["CFBundleShortVersionString"] ?? "?") (\(info["CFBundleVersion"] ?? "?"))",
             "os_version": ProcessInfo.processInfo.operatingSystemVersionString,
         ]
